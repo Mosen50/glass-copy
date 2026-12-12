@@ -195,6 +195,7 @@ export interface GlassCopyBridge {
   windowControls: {
     minimize: () => void;
     close: () => void;
+    startDrag?: () => void;
   };
 }
 

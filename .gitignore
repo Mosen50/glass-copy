@@ -2,6 +2,8 @@ node_modules/
 dist/
 release/
 native/CopySensor.exe
+native/bin/
+native/webview2/
 PLAN.md
 *.log
 .DS_Store

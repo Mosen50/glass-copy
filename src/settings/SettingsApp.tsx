@@ -71,7 +71,14 @@ export const SettingsApp: React.FC = () => {
 
   return (
     <div className="studio-shell">
-      <header className="studio-titlebar">
+      <header
+        className="studio-titlebar"
+        onMouseDown={(e) => {
+          if (e.button === 0 && !(e.target as HTMLElement).closest('button')) {
+            window.glassCopy?.windowControls.startDrag?.();
+          }
+        }}
+      >
         <div className="studio-brand">
           <div className="brand-orb">
             <Sparkles size={13} color="#ffffff" />
