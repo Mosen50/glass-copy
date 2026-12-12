@@ -27,7 +27,7 @@ Or double-click `start-glasscopy.cmd` after building.
 
 ## Release Package
 
-Download `GlassCopy-v1.0.0-win-x64.zip` from [Releases](../../releases), unzip, and double-click `GlassCopy.exe` (no Node.js required).
+Download `GlassCopy-v1.0.0-win-x64.7z` from [Releases](../../releases), extract it (7-Zip / Windows 11 built-in extractor), and double-click `GlassCopy.exe` (no Node.js required).
 
 To build the portable release zip locally:
 
