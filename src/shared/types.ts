@@ -162,22 +162,22 @@ export const MOTION_PRESETS: Record<MotionPresetId, SpringSpec> = {
     id: 'silky',
     name: 'Silky Fluid',
     subtitle: '苹果级丝滑阻尼（推荐）',
-    enter: { type: 'spring', stiffness: 420, damping: 31, mass: 0.78 },
-    exitDuration: 0.26,
+    enter: { type: 'spring', stiffness: 580, damping: 34, mass: 0.62 },
+    exitDuration: 0.2,
   },
   snappy: {
     id: 'snappy',
     name: 'Crisp Snap',
     subtitle: '干脆利落 · 极速定格',
-    enter: { type: 'spring', stiffness: 620, damping: 38, mass: 0.62 },
-    exitDuration: 0.19,
+    enter: { type: 'spring', stiffness: 760, damping: 40, mass: 0.52 },
+    exitDuration: 0.16,
   },
   bouncy: {
     id: 'bouncy',
     name: 'Liquid Bounce',
     subtitle: '果冻回弹 · 液滴质感',
-    enter: { type: 'spring', stiffness: 390, damping: 20, mass: 0.82 },
-    exitDuration: 0.28,
+    enter: { type: 'spring', stiffness: 480, damping: 22, mass: 0.68 },
+    exitDuration: 0.22,
   },
 };
 

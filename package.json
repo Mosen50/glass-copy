@@ -1,6 +1,6 @@
 {
   "name": "glass-copy",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Apple Liquid Glass Ctrl+C selection highlight overlay for Windows",
   "main": "electron/main.js",
   "scripts": {

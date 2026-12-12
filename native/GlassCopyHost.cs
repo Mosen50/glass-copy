@@ -16,7 +16,93 @@ using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using WpfApplication = System.Windows.Application;
-using WpfBrushes = System.Windows.Media.Brushes;
+
+[ComImport]
+[Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IDCompositionDevice
+{
+    [PreserveSig]
+    int Commit();
+    [PreserveSig]
+    int WaitForCommitCompletion();
+    [PreserveSig]
+    int GetFrameStatistics(IntPtr statistics);
+    [PreserveSig]
+    int CreateTargetForHwnd(
+        IntPtr hwnd,
+        [MarshalAs(UnmanagedType.Bool)] bool topmost,
+        [MarshalAs(UnmanagedType.Interface)] out IDCompositionTarget target);
+    [PreserveSig]
+    int CreateVisual([MarshalAs(UnmanagedType.Interface)] out IDCompositionVisual visual);
+}
+
+[ComImport]
+[Guid("EACDD04C-117E-4E17-88F4-D1B12B0E3D89")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IDCompositionTarget
+{
+    [PreserveSig]
+    int SetRoot([MarshalAs(UnmanagedType.Interface)] IDCompositionVisual visual);
+}
+
+[ComImport]
+[Guid("4D93059D-097B-4651-9A60-F0F25116E2F3")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IDCompositionVisual
+{
+}
+
+internal sealed class OverlayHostWindow : NativeWindow, IDisposable
+{
+    private const int WsPopup = unchecked((int)0x80000000);
+    private const int WsExTopMost = 0x00000008;
+    private const int WsExTransparent = 0x00000020;
+    private const int WsExToolWindow = 0x00000080;
+    private const int WsExLayered = 0x00080000;
+    private const int WsExNoRedirectionBitmap = 0x00200000;
+    private const int WsExNoActivate = 0x08000000;
+    private const int WmNcHitTest = 0x0084;
+    private const int WmMouseActivate = 0x0021;
+    private const int HtTransparent = -1;
+    private const int MaNoActivate = 3;
+
+    public OverlayHostWindow(int x, int y, int width, int height)
+    {
+        var cp = new CreateParams
+        {
+            Caption = "GlassCopy Overlay",
+            X = x,
+            Y = y,
+            Width = width,
+            Height = height,
+            Style = WsPopup,
+            ExStyle = WsExTopMost | WsExTransparent | WsExToolWindow | WsExLayered | WsExNoRedirectionBitmap | WsExNoActivate
+        };
+        CreateHandle(cp);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmNcHitTest)
+        {
+            m.Result = new IntPtr(HtTransparent);
+            return;
+        }
+        if (m.Msg == WmMouseActivate)
+        {
+            m.Result = new IntPtr(MaNoActivate);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
+    public void Dispose()
+    {
+        if (Handle != IntPtr.Zero)
+            DestroyHandle();
+    }
+}
 
 internal sealed class GlassCopySettings
 {
@@ -32,16 +118,17 @@ internal sealed class GlassCopyHost
     private const string VirtualHost = "glasscopy.local";
     private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunRegName = "GlassCopy";
-    private const int GwlExStyle = -20;
-    private const int WsExTransparent = 0x00000020;
-    private const int WsExToolWindow = 0x00000080;
-    private const int WsExLayered = 0x00080000;
-    private const int WsExNoActivate = 0x08000000;
-    private const uint LwaAlpha = 0x00000002;
-    private const uint SwpNoSize = 0x0001;
-    private const uint SwpNoMove = 0x0002;
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+    private const int WmNcLButtonDown = 0x00A1;
+    private const int HtCaption = 2;
+    private const int SwHide = 0;
+    private const int SwShowNoActivate = 4;
     private const uint SwpNoActivate = 0x0010;
     private static readonly IntPtr HwndTopmost = new IntPtr(-1);
+    private static readonly Guid IidDCompositionDevice = new Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3");
 
     private static readonly HashSet<string> ValidThemes = new HashSet<string>(
         new[] { "liquid-clear", "prism-frost", "aurora-glass", "obsidian-glass" });
@@ -57,25 +144,36 @@ internal sealed class GlassCopyHost
 
     private WpfApplication wpfApp;
     private CoreWebView2Environment webEnv;
-    private Window overlayWindow;
-    private WebView2 overlayWebView;
+
+    // Zero-HWND DirectComposition WebView2 overlay (100% kernel click-through, zero beep!)
+    private OverlayHostWindow overlayHwndHost;
+    private IDCompositionDevice dcompDevice;
+    private IDCompositionTarget dcompTarget;
+    private IDCompositionVisual dcompVisual;
+    private CoreWebView2CompositionController overlayController;
+    private CoreWebView2 overlayCore;
     private bool overlayReady;
+    private CancellationTokenSource hideOverlayCts;
+    private int overlayPhysX;
+    private int overlayPhysY;
+    private int overlayPhysW;
+    private int overlayPhysH;
+    private double overlayScale = 1.0;
+
+    // Studio Settings Window
     private Window studioWindow;
     private WebView2 studioWebView;
+    private bool studioWebViewInitialized;
     private bool studioReady;
+
     private NotifyIcon trayIcon;
     private ToolStripMenuItem pauseMenuItem;
     private ToolStripMenuItem startupMenuItem;
     private Process sensorProcess;
+    private long sensorGeneration;
     private bool quitting;
     private long eventCounter;
     private GlassCopySettings settings = new GlassCopySettings();
-
-    // Virtual desktop physical bounds and overlay WPF DIP origin
-    private double overlayOriginX;
-    private double overlayOriginY;
-    private double overlayScaleX = 1.0;
-    private double overlayScaleY = 1.0;
 
     [STAThread]
     private static void Main(string[] args)
@@ -109,7 +207,6 @@ internal sealed class GlassCopyHost
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "GlassCopy");
         settingsFile = Path.Combine(userDataDir, "settings.json");
-        Directory.CreateDirectory(userDataDir);
     }
 
     private static string ResolveDistDir(string baseDir)
@@ -158,6 +255,7 @@ internal sealed class GlassCopyHost
     {
         try
         {
+            Directory.CreateDirectory(userDataDir);
             string wv2Data = Path.Combine(userDataDir, "WebView2");
             var options = new CoreWebView2EnvironmentOptions("--disable-background-timer-throttling");
             webEnv = await CoreWebView2Environment.CreateAsync(null, wv2Data, options);
@@ -166,7 +264,7 @@ internal sealed class GlassCopyHost
             if (settings.enabled)
                 StartSensor();
 
-            await InitOverlayWindow();
+            await InitOverlayComposition();
             InitStudioWindow();
 
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -190,6 +288,16 @@ internal sealed class GlassCopyHost
         quitting = true;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         StopSensor();
+        if (overlayController != null)
+        {
+            try { overlayController.Close(); } catch { }
+            overlayController = null;
+        }
+        if (overlayHwndHost != null)
+        {
+            overlayHwndHost.Dispose();
+            overlayHwndHost = null;
+        }
         if (trayIcon != null)
         {
             trayIcon.Visible = false;
@@ -260,93 +368,130 @@ internal sealed class GlassCopyHost
 ";
     }
 
-    private async Task InitOverlayWindow()
+    private async Task InitOverlayComposition()
     {
-        overlayWindow = new Window
+        RefreshVirtualScreenMetrics();
+        overlayHwndHost = new OverlayHostWindow(overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH);
+        IntPtr hwnd = overlayHwndHost.Handle;
+
+        // Create DirectComposition device, target, and root visual (NO child HWNDs!)
+        Guid iid = IidDCompositionDevice;
+        int hr = DCompositionCreateDevice(IntPtr.Zero, ref iid, out dcompDevice);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+
+        hr = dcompDevice.CreateTargetForHwnd(hwnd, true, out dcompTarget);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+
+        hr = dcompDevice.CreateVisual(out dcompVisual);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+
+        hr = dcompTarget.SetRoot(dcompVisual);
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+
+        hr = dcompDevice.Commit();
+        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+
+        overlayController = await webEnv.CreateCoreWebView2CompositionControllerAsync(hwnd);
+        overlayController.DefaultBackgroundColor = System.Drawing.Color.Transparent;
+        overlayController.RootVisualTarget = dcompVisual;
+        overlayController.Bounds = new Rectangle(0, 0, overlayPhysW, overlayPhysH);
+        overlayController.IsVisible = true;
+        dcompDevice.Commit();
+
+        overlayCore = overlayController.CoreWebView2;
+        overlayCore.Settings.AreDefaultContextMenusEnabled = false;
+        overlayCore.Settings.AreDevToolsEnabled = false;
+        overlayCore.Settings.IsStatusBarEnabled = false;
+        overlayCore.SetVirtualHostNameToFolderMapping(VirtualHost, distDir, CoreWebView2HostResourceAccessKind.Allow);
+        await overlayCore.AddScriptToExecuteOnDocumentCreatedAsync(BuildBridgeScript());
+        overlayCore.WebMessageReceived += (s, e) => HandleWebMessage(overlayCore, e.WebMessageAsJson, false);
+        overlayCore.NavigationCompleted += (s, e) =>
         {
-            Title = "GlassCopy Overlay",
-            WindowStyle = WindowStyle.None,
-            AllowsTransparency = false,
-            Background = WpfBrushes.Transparent,
-            Topmost = true,
-            ShowInTaskbar = false,
-            ShowActivated = false,
-            ResizeMode = ResizeMode.NoResize,
-            IsHitTestVisible = false
-        };
-
-        overlayWindow.SourceInitialized += (s, e) =>
-        {
-            IntPtr hwnd = new WindowInteropHelper(overlayWindow).Handle;
-            HwndSource src = HwndSource.FromHwnd(hwnd);
-            if (src != null && src.CompositionTarget != null)
-                src.CompositionTarget.BackgroundColor = System.Windows.Media.Colors.Transparent;
-
-            int ex = GetWindowLong(hwnd, GwlExStyle);
-            SetWindowLong(hwnd, GwlExStyle, ex | WsExLayered | WsExTransparent | WsExToolWindow | WsExNoActivate);
-            SetLayeredWindowAttributes(hwnd, 0, 255, LwaAlpha);
-            var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-            DwmExtendFrameIntoClientArea(hwnd, ref margins);
-            SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
-        };
-
-        overlayWebView = new WebView2
-        {
-            DefaultBackgroundColor = System.Drawing.Color.Transparent,
-            IsHitTestVisible = false
-        };
-        overlayWindow.Content = overlayWebView;
-
-        UpdateOverlayBounds();
-        overlayWindow.Show();
-        UpdateOverlayDpi();
-
-        await overlayWebView.EnsureCoreWebView2Async(webEnv);
-        CoreWebView2 core = overlayWebView.CoreWebView2;
-        core.Settings.AreDefaultContextMenusEnabled = false;
-        core.Settings.AreDevToolsEnabled = false;
-        core.Settings.IsStatusBarEnabled = false;
-        core.SetVirtualHostNameToFolderMapping(VirtualHost, distDir, CoreWebView2HostResourceAccessKind.Allow);
-        await core.AddScriptToExecuteOnDocumentCreatedAsync(BuildBridgeScript());
-        core.WebMessageReceived += OnOverlayMessage;
-        core.NavigationCompleted += (s, e) =>
-        {
+            if (!e.IsSuccess) return;
             overlayReady = true;
-            PostToWebView(overlayWebView, new Dictionary<string, object>
+            UpdateOverlayScale();
+            PostToCore(overlayCore, new Dictionary<string, object>
             {
                 { "type", "settings-change" },
                 { "payload", SettingsToDict() }
             });
         };
-        core.Navigate("https://" + VirtualHost + "/overlay.html");
+        overlayCore.Navigate("https://" + VirtualHost + "/overlay.html");
+        ShowWindow(hwnd, SwHide);
+    }
+
+    private void RefreshVirtualScreenMetrics()
+    {
+        overlayPhysX = GetSystemMetrics(SmXVirtualScreen);
+        overlayPhysY = GetSystemMetrics(SmYVirtualScreen);
+        overlayPhysW = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+        overlayPhysH = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+        UpdateOverlayScale();
+    }
+
+    private void UpdateOverlayScale()
+    {
+        if (overlayController != null && overlayController.RasterizationScale > 0)
+        {
+            overlayScale = overlayController.RasterizationScale;
+            return;
+        }
+        if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+        {
+            try
+            {
+                uint dpi = GetDpiForWindow(overlayHwndHost.Handle);
+                if (dpi >= 96)
+                {
+                    overlayScale = dpi / 96.0;
+                    return;
+                }
+            }
+            catch { }
+        }
+        overlayScale = 1.0;
     }
 
     private void UpdateOverlayBounds()
     {
-        if (overlayWindow == null) return;
-        double left = SystemParameters.VirtualScreenLeft;
-        double top = SystemParameters.VirtualScreenTop;
-        double width = SystemParameters.VirtualScreenWidth;
-        double height = SystemParameters.VirtualScreenHeight;
-        overlayOriginX = left;
-        overlayOriginY = top;
-        overlayWindow.Left = left;
-        overlayWindow.Top = top;
-        overlayWindow.Width = width;
-        overlayWindow.Height = height;
-        UpdateOverlayDpi();
+        RefreshVirtualScreenMetrics();
+        if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+        {
+            SetWindowPos(overlayHwndHost.Handle, HwndTopmost,
+                overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH, SwpNoActivate);
+        }
+        if (overlayController != null)
+        {
+            overlayController.Bounds = new Rectangle(0, 0, overlayPhysW, overlayPhysH);
+            if (dcompDevice != null) dcompDevice.Commit();
+        }
     }
 
-    private void UpdateOverlayDpi()
+    private void ShowOverlayTemporarily(int durationMs)
     {
-        if (overlayWindow == null) return;
-        PresentationSource source = PresentationSource.FromVisual(overlayWindow);
-        if (source != null && source.CompositionTarget != null)
+        if (overlayHwndHost == null || overlayHwndHost.Handle == IntPtr.Zero || quitting) return;
+        IntPtr hwnd = overlayHwndHost.Handle;
+        ShowWindow(hwnd, SwShowNoActivate);
+        SetWindowPos(hwnd, HwndTopmost, overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH, SwpNoActivate);
+
+        if (hideOverlayCts != null)
         {
-            Matrix m = source.CompositionTarget.TransformToDevice;
-            overlayScaleX = m.M11 > 0 ? m.M11 : 1.0;
-            overlayScaleY = m.M22 > 0 ? m.M22 : 1.0;
+            try { hideOverlayCts.Cancel(); hideOverlayCts.Dispose(); } catch { }
         }
+        var cts = new CancellationTokenSource();
+        hideOverlayCts = cts;
+        Task.Delay(durationMs, cts.Token).ContinueWith(t =>
+        {
+            if (t.IsCanceled || quitting || wpfApp == null) return;
+            wpfApp.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (hideOverlayCts == cts && overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+                {
+                    hideOverlayCts = null;
+                    ShowWindow(overlayHwndHost.Handle, SwHide);
+                }
+            }));
+        });
     }
 
     private void OnDisplaySettingsChanged(object sender, EventArgs e)
@@ -354,8 +499,6 @@ internal sealed class GlassCopyHost
         if (wpfApp != null && !quitting)
             wpfApp.Dispatcher.BeginInvoke(new Action(UpdateOverlayBounds));
     }
-
-    private bool studioWebViewInitialized;
 
     private void InitStudioWindow()
     {
@@ -400,11 +543,12 @@ internal sealed class GlassCopyHost
             core.Settings.IsStatusBarEnabled = false;
             core.SetVirtualHostNameToFolderMapping(VirtualHost, distDir, CoreWebView2HostResourceAccessKind.Allow);
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BuildBridgeScript());
-            core.WebMessageReceived += OnStudioMessage;
+            core.WebMessageReceived += (s2, e2) => HandleWebMessage(core, e2.WebMessageAsJson, true);
             core.NavigationCompleted += (s2, e2) =>
             {
+                if (!e2.IsSuccess) return;
                 studioReady = true;
-                PostToWebView(studioWebView, new Dictionary<string, object>
+                PostToCore(core, new Dictionary<string, object>
                 {
                     { "type", "settings-change" },
                     { "payload", SettingsToDict() }
@@ -412,7 +556,10 @@ internal sealed class GlassCopyHost
             };
             core.Navigate("https://" + VirtualHost + "/settings.html");
         }
-        catch { }
+        catch
+        {
+            studioWebViewInitialized = false;
+        }
     }
 
     private void ShowStudio()
@@ -424,17 +571,7 @@ internal sealed class GlassCopyHost
         studioWindow.Activate();
     }
 
-    private void OnOverlayMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
-    {
-        HandleWebMessage(overlayWebView, e.WebMessageAsJson, false);
-    }
-
-    private void OnStudioMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
-    {
-        HandleWebMessage(studioWebView, e.WebMessageAsJson, true);
-    }
-
-    private void HandleWebMessage(WebView2 targetWebView, string rawJson, bool isStudio)
+    private void HandleWebMessage(CoreWebView2 targetCore, string rawJson, bool isStudio)
     {
         Dictionary<string, object> msg;
         try
@@ -455,7 +592,16 @@ internal sealed class GlassCopyHost
             else if (act == "close") studioWindow.Hide();
             else if (act == "drag")
             {
-                try { studioWindow.DragMove(); } catch { }
+                IntPtr studioHwnd = new WindowInteropHelper(studioWindow).Handle;
+                if (studioHwnd != IntPtr.Zero)
+                {
+                    NativePoint pt;
+                    IntPtr lParam = GetCursorPos(out pt)
+                        ? new IntPtr(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF))
+                        : IntPtr.Zero;
+                    ReleaseCapture();
+                    SendMessage(studioHwnd, WmNcLButtonDown, new IntPtr(HtCaption), lParam);
+                }
             }
             return;
         }
@@ -483,7 +629,7 @@ internal sealed class GlassCopyHost
                 result = true;
             }
 
-            PostToWebView(targetWebView, new Dictionary<string, object>
+            PostToCore(targetCore, new Dictionary<string, object>
             {
                 { "type", "response" },
                 { "id", id },
@@ -492,17 +638,21 @@ internal sealed class GlassCopyHost
         }
     }
 
-    private void PostToWebView(WebView2 wv, object messageObj)
+    private void PostToCore(CoreWebView2 core, object messageObj)
     {
-        if (wv != null && wv.CoreWebView2 != null)
+        if (core != null)
         {
-            wv.CoreWebView2.PostWebMessageAsJson(json.Serialize(messageObj));
+            core.PostWebMessageAsJson(json.Serialize(messageObj));
         }
     }
 
     private void TriggerDemo(Dictionary<string, object> payload)
     {
+        UpdateOverlayScale();
+        double originDipX = overlayPhysX / overlayScale;
+        double originDipY = overlayPhysY / overlayScale;
         var rects = new List<Dictionary<string, object>>();
+
         if (payload != null && payload.ContainsKey("rects"))
         {
             var rawRects = payload["rects"] as System.Collections.ArrayList;
@@ -512,8 +662,8 @@ internal sealed class GlassCopyHost
                 {
                     var r = item as Dictionary<string, object>;
                     if (r == null) continue;
-                    double x = ToDouble(r, "x") - overlayOriginX;
-                    double y = ToDouble(r, "y") - overlayOriginY;
+                    double x = ToDouble(r, "x") - originDipX;
+                    double y = ToDouble(r, "y") - originDipY;
                     double w = ToDouble(r, "w");
                     double h = ToDouble(r, "h");
                     if (w > 0 && h > 0)
@@ -529,8 +679,8 @@ internal sealed class GlassCopyHost
 
         if (rects.Count == 0)
         {
-            double cx = (SystemParameters.PrimaryScreenWidth - 320) / 2.0 - overlayOriginX;
-            double cy = (SystemParameters.PrimaryScreenHeight - 36) / 2.0 - overlayOriginY;
+            double cx = (SystemParameters.PrimaryScreenWidth - 320) / 2.0 - originDipX;
+            double cy = (SystemParameters.PrimaryScreenHeight - 36) / 2.0 - originDipY;
             rects.Add(new Dictionary<string, object>
             {
                 { "x", cx }, { "y", cy }, { "w", 320.0 }, { "h", 36.0 }
@@ -544,8 +694,8 @@ internal sealed class GlassCopyHost
             var c = payload["cursor"] as Dictionary<string, object>;
             if (c != null)
             {
-                curX = ToDouble(c, "x") - overlayOriginX;
-                curY = ToDouble(c, "y") - overlayOriginY;
+                curX = ToDouble(c, "x") - originDipX;
+                curY = ToDouble(c, "y") - originDipY;
             }
         }
 
@@ -564,9 +714,8 @@ internal sealed class GlassCopyHost
         double localCurX,
         double localCurY)
     {
-        if (!overlayReady || overlayWebView == null) return;
-        IntPtr hwnd = new WindowInteropHelper(overlayWindow).Handle;
-        SetWindowPos(hwnd, HwndTopmost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+        if (!overlayReady || overlayCore == null) return;
+        ShowOverlayTemporarily(1300);
 
         var copyEvent = new Dictionary<string, object>
         {
@@ -580,7 +729,7 @@ internal sealed class GlassCopyHost
             { "cursor", new Dictionary<string, object> { { "x", localCurX }, { "y", localCurY } } }
         };
 
-        PostToWebView(overlayWebView, new Dictionary<string, object>
+        PostToCore(overlayCore, new Dictionary<string, object>
         {
             { "type", "copy-event" },
             { "payload", copyEvent }
@@ -606,32 +755,40 @@ internal sealed class GlassCopyHost
 
         Process proc = Process.Start(psi);
         sensorProcess = proc;
+        long gen = Interlocked.Increment(ref sensorGeneration);
         proc.EnableRaisingEvents = true;
         proc.OutputDataReceived += (s, e) =>
         {
             if (string.IsNullOrEmpty(e.Data)) return;
-            HandleSensorLine(e.Data);
+            if (Interlocked.Read(ref sensorGeneration) != gen) return;
+            HandleSensorLine(e.Data, gen);
         };
         proc.Exited += (s, e) =>
         {
-            if (sensorProcess == proc)
-                sensorProcess = null;
-            if (!quitting && settings.enabled)
+            if (wpfApp == null) return;
+            wpfApp.Dispatcher.BeginInvoke(new Action(() =>
             {
-                Task.Delay(1000).ContinueWith(_ =>
+                if (sensorProcess == proc)
+                    sensorProcess = null;
+                if (!quitting && settings.enabled && Interlocked.Read(ref sensorGeneration) == gen)
                 {
-                    if (!quitting && settings.enabled && wpfApp != null)
-                        wpfApp.Dispatcher.BeginInvoke(new Action(StartSensor));
-                });
-            }
+                    Task.Delay(1000).ContinueWith(_ =>
+                    {
+                        if (!quitting && settings.enabled && wpfApp != null)
+                            wpfApp.Dispatcher.BeginInvoke(new Action(StartSensor));
+                    });
+                }
+            }));
         };
         proc.BeginOutputReadLine();
     }
 
     private void StopSensor()
     {
+        Interlocked.Increment(ref sensorGeneration);
         Process proc = sensorProcess;
         sensorProcess = null;
+        HideOverlayImmediately();
         if (proc == null) return;
         try
         {
@@ -647,7 +804,20 @@ internal sealed class GlassCopyHost
         try { proc.Dispose(); } catch { }
     }
 
-    private void HandleSensorLine(string line)
+    private void HideOverlayImmediately()
+    {
+        if (hideOverlayCts != null)
+        {
+            try { hideOverlayCts.Cancel(); hideOverlayCts.Dispose(); } catch { }
+            hideOverlayCts = null;
+        }
+        if (overlayReady && overlayCore != null)
+            PostToCore(overlayCore, new Dictionary<string, object> { { "type", "dismiss" } });
+        if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+            ShowWindow(overlayHwndHost.Handle, SwHide);
+    }
+
+    private void HandleSensorLine(string line, long gen)
     {
         Dictionary<string, object> msg;
         try
@@ -667,9 +837,10 @@ internal sealed class GlassCopyHost
             {
                 wpfApp.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if (overlayReady && overlayWebView != null)
+                    if (overlayReady && overlayCore != null && hideOverlayCts != null)
                     {
-                        PostToWebView(overlayWebView, new Dictionary<string, object> { { "type", "dismiss" } });
+                        PostToCore(overlayCore, new Dictionary<string, object> { { "type", "dismiss" } });
+                        ShowOverlayTemporarily(250);
                     }
                 }));
             }
@@ -688,7 +859,8 @@ internal sealed class GlassCopyHost
         {
             wpfApp.Dispatcher.BeginInvoke(new Action(() =>
             {
-                UpdateOverlayDpi();
+                if (!settings.enabled || Interlocked.Read(ref sensorGeneration) != gen) return;
+                UpdateOverlayScale();
                 var localRects = new List<Dictionary<string, object>>();
                 if (rawRects != null)
                 {
@@ -696,10 +868,10 @@ internal sealed class GlassCopyHost
                     {
                         var r = item as Dictionary<string, object>;
                         if (r == null) continue;
-                        double x = ToDouble(r, "x") / overlayScaleX - overlayOriginX;
-                        double y = ToDouble(r, "y") / overlayScaleY - overlayOriginY;
-                        double w = ToDouble(r, "w") / overlayScaleX;
-                        double h = ToDouble(r, "h") / overlayScaleY;
+                        double x = (ToDouble(r, "x") - overlayPhysX) / overlayScale;
+                        double y = (ToDouble(r, "y") - overlayPhysY) / overlayScale;
+                        double w = ToDouble(r, "w") / overlayScale;
+                        double h = ToDouble(r, "h") / overlayScale;
                         if (w > 0 && h > 0)
                         {
                             localRects.Add(new Dictionary<string, object>
@@ -710,8 +882,8 @@ internal sealed class GlassCopyHost
                     }
                 }
 
-                double cx = rawCursor != null ? ToDouble(rawCursor, "x") / overlayScaleX - overlayOriginX : 0;
-                double cy = rawCursor != null ? ToDouble(rawCursor, "y") / overlayScaleY - overlayOriginY : 0;
+                double cx = rawCursor != null ? (ToDouble(rawCursor, "x") - overlayPhysX) / overlayScale : 0;
+                double cy = rawCursor != null ? (ToDouble(rawCursor, "y") - overlayPhysY) / overlayScale : 0;
                 DispatchOverlayCopy(source, text, charCount, localRects, cx, cy);
             }));
         }
@@ -856,8 +1028,9 @@ internal sealed class GlassCopyHost
             { "type", "settings-change" },
             { "payload", SettingsToDict() }
         };
-        if (overlayReady && overlayWebView != null) PostToWebView(overlayWebView, msg);
-        if (studioReady && studioWebView != null) PostToWebView(studioWebView, msg);
+        if (overlayReady && overlayCore != null) PostToCore(overlayCore, msg);
+        if (studioReady && studioWebView != null && studioWebView.CoreWebView2 != null)
+            PostToCore(studioWebView.CoreWebView2, msg);
     }
 
     private Dictionary<string, object> SettingsToDict()
@@ -879,8 +1052,10 @@ internal sealed class GlassCopyHost
             using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunRegPath, false))
             {
                 if (key == null) return false;
-                object val = key.GetValue(RunRegName);
-                return val != null && !string.IsNullOrEmpty(Convert.ToString(val));
+                string val = Convert.ToString(key.GetValue(RunRegName));
+                if (string.IsNullOrEmpty(val)) return false;
+                string exePath = Process.GetCurrentProcess().MainModule.FileName;
+                return val.IndexOf(exePath, StringComparison.OrdinalIgnoreCase) >= 0;
             }
         }
         catch { return false; }
@@ -924,22 +1099,29 @@ internal sealed class GlassCopyHost
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct DwmMargins
+    private struct NativePoint
     {
-        public int Left;
-        public int Right;
-        public int Top;
-        public int Bottom;
+        public int X;
+        public int Y;
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins margins);
+    [DllImport("dcomp.dll")]
+    private static extern int DCompositionCreateDevice(
+        IntPtr dxgiDevice,
+        ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IDCompositionDevice device);
     [DllImport("user32.dll")]
-    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+    private static extern bool GetCursorPos(out NativePoint pt);
     [DllImport("user32.dll")]
-    private static extern int GetWindowLong(IntPtr hwnd, int index);
+    private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")]
-    private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")]

@@ -164,7 +164,7 @@ export const OverlayApp: React.FC = () => {
 
       clearTimerRef.current = window.setTimeout(() => {
         setBurst((prev) => (prev && prev.uid === uid ? null : prev));
-      }, 1150);
+      }, 950);
     });
 
     const offDismiss = bridge.onDismiss(() => {
@@ -291,8 +291,8 @@ export const OverlayApp: React.FC = () => {
                     },
                   }}
                   transition={{
-                    opacity: { duration: 0.16, delay: staggerDelay, ease: 'easeOut' },
-                    filter: { duration: 0.22, delay: staggerDelay, ease: 'easeOut' },
+                    opacity: { duration: 0.1, delay: staggerDelay, ease: 'easeOut' },
+                    filter: { duration: 0.14, delay: staggerDelay, ease: 'easeOut' },
                     scale: { ...spring.enter, delay: staggerDelay },
                   }}
                   style={{
@@ -360,8 +360,8 @@ export const OverlayApp: React.FC = () => {
                       initial={{ x: -sheenWidth, opacity: 0 }}
                       animate={{ x: w + sheenWidth * 0.4, opacity: [0, 0.95, 0.95, 0] }}
                       transition={{
-                        duration: 0.58,
-                        delay: staggerDelay + 0.04,
+                        duration: 0.44,
+                        delay: staggerDelay + 0.01,
                         ease: [0.22, 1, 0.36, 1],
                       }}
                     />

@@ -25,11 +25,23 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     private const int DragWindowMs = 8000;
     private const int PreviewLimit = 160;
     private const int RectLimit = 48;
-    private const int AutomationBudgetMs = 420;
+    private const int AutomationBudgetMs = 220;
     private const int KeyboardLowLevelHook = 13;
     private const int MouseLowLevelHook = 14;
+    private const int VkControl = 0x11;
+    private const int VkMenu = 0x12;
     private const int LeftControlKey = 0xA2;
     private const int RightControlKey = 0xA3;
+    private const int LeftAltKey = 0xA4;
+    private const int RightAltKey = 0xA5;
+    private const int TabKey = 0x09;
+    private const int EscapeKey = 0x1B;
+    private const int PageUpKey = 0x21;
+    private const int PageDownKey = 0x22;
+    private const int LeftWinKey = 0x5B;
+    private const int RightWinKey = 0x5C;
+    private const int F4Key = 0x73;
+    private const int WKey = 0x57;
     private const int DoubleClickWidth = 36;
     private const int DoubleClickHeight = 37;
     private const int VirtualScreenWidth = 78;
@@ -52,7 +64,10 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     private volatile bool anyCopy;
     private bool leftCtrl;
     private bool rightCtrl;
+    private bool leftAlt;
+    private bool rightAlt;
     private long lastShortcut = -ShortcutWindowMs - 1;
+    private long dismissGeneration;
     private bool leftDown;
     private Point dragMin;
     private Point dragMax;
@@ -181,8 +196,23 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                     leftCtrl = pressed;
                 else if (key == RightControlKey)
                     rightCtrl = pressed;
-                else if (pressed && (leftCtrl || rightCtrl) && (key == 0x43 || key == 0x2D))
-                    lastShortcut = clock.ElapsedMilliseconds;
+                else if (key == LeftAltKey)
+                    leftAlt = pressed;
+                else if (key == RightAltKey)
+                    rightAlt = pressed;
+                else if (pressed)
+                {
+                    bool ctrlDown = (GetAsyncKeyState(VkControl) & 0x8000) != 0;
+                    bool altDown = (GetAsyncKeyState(VkMenu) & 0x8000) != 0;
+                    if (ctrlDown && !altDown && (key == 0x43 || key == 0x2D))
+                        lastShortcut = clock.ElapsedMilliseconds;
+                    else if (
+                        key == EscapeKey || key == PageUpKey || key == PageDownKey
+                        || key == LeftWinKey || key == RightWinKey
+                        || (altDown && (key == TabKey || key == F4Key))
+                        || (ctrlDown && key == WKey))
+                        EmitDismiss();
+                }
             }
         }
         return CallNextHookEx(IntPtr.Zero, code, message, data);
@@ -198,6 +228,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                 leftDown = true;
                 dragMin = dragMax = ReadHookPoint(data);
                 lastDrag = Rect.Empty;
+                EmitDismiss();
             }
             else if (leftDown && (kind == 0x0200 || kind == 0x0202))
             {
@@ -207,17 +238,23 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                 if (kind == 0x0202)
                     FinishMouseGesture(point);
             }
-            else if (kind == 0x020A || kind == 0x020E)
+            else if (kind == 0x0204 || kind == 0x0207 || kind == 0x020A || kind == 0x020E)
             {
-                long now = clock.ElapsedMilliseconds;
-                if (now - lastDismissSent >= 80)
-                {
-                    lastDismissSent = now;
-                    try { Console.WriteLine("{\"type\":\"dismiss\"}"); } catch { }
-                }
+                EmitDismiss();
             }
         }
         return CallNextHookEx(IntPtr.Zero, code, message, data);
+    }
+
+    private void EmitDismiss()
+    {
+        Interlocked.Increment(ref dismissGeneration);
+        long now = clock.ElapsedMilliseconds;
+        if (now - lastDismissSent >= 60)
+        {
+            lastDismissSent = now;
+            try { Console.WriteLine("{\"type\":\"dismiss\"}"); } catch { }
+        }
     }
 
     private static Point ReadHookPoint(IntPtr data)
@@ -283,6 +320,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
             Sequence = GetClipboardSequenceNumber(),
             ClockTime = now,
             Timestamp = (long)(DateTime.UtcNow - Epoch).TotalMilliseconds,
+            DismissGen = Interlocked.Read(ref dismissGeneration),
             Foreground = foreground,
             Cursor = cursor,
             DragEnd = dragEnd,
@@ -391,7 +429,18 @@ internal sealed class CopySensor : NativeWindow, IDisposable
 
     private void WriteCopy(long id, ClipboardUpdate update, string preview, int length)
     {
+        // Abort if user already clicked, scrolled, or switched/closed the window while queued
+        if (Interlocked.Read(ref dismissGeneration) != update.DismissGen
+            || (update.Foreground != IntPtr.Zero && GetForegroundWindow() != update.Foreground))
+            return;
+
         List<Rect> rects = ResolveAutomation(update);
+
+        // Re-check after UIA wait: if user clicked/closed/switched during UIA, drop stale copy!
+        if (Interlocked.Read(ref dismissGeneration) != update.DismissGen
+            || (update.Foreground != IntPtr.Zero && GetForegroundWindow() != update.Foreground))
+            return;
+
         string source = "uia";
         if (rects.Count == 0)
         {
@@ -504,12 +553,15 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                     TryElementAndAncestors(atDrag, walker, root, 16, update.MaxArea, rects);
             }
 
-            // 3. Try AutomationElement at the current cursor position
-            if (rects.Count == 0)
+            // 3. Try AutomationElement at the current cursor position (skip if same point as DragEnd)
+            bool cursorNearDragEnd = update.HasDragEnd
+                && Math.Abs(update.Cursor.X - update.DragEnd.X) <= 8
+                && Math.Abs(update.Cursor.Y - update.DragEnd.Y) <= 8;
+            if (rects.Count == 0 && !cursorNearDragEnd)
             {
                 AutomationElement atCursor = AutomationElement.FromPoint(new Point(update.Cursor.X, update.Cursor.Y));
                 if (atCursor != null)
-                    TryElementAndAncestors(atCursor, walker, root, 16, update.MaxArea, rects);
+                    TryElementAndAncestors(atCursor, walker, root, 14, update.MaxArea, rects);
             }
 
             // 4. Search ALL TextPattern providers in the foreground window (FindFirst stops at empty inputs!)
@@ -530,7 +582,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                             foreach (AutomationElement provider in providers)
                             {
                                 TryTextSelection(provider, update.MaxArea, rects);
-                                if (rects.Count > 0 || ++checkedCount >= 40)
+                                if (rects.Count > 0 || ++checkedCount >= 18)
                                     break;
                             }
                         }
@@ -732,6 +784,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         public uint Sequence;
         public long ClockTime;
         public long Timestamp;
+        public long DismissGen;
         public IntPtr Foreground;
         public PixelPoint Cursor;
         public Point DragEnd;
