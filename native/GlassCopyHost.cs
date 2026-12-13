@@ -20,8 +20,8 @@ using WpfApplication = System.Windows.Application;
 using PhysicalPoint = System.Drawing.Point;
 using PhysicalRect = System.Windows.Rect;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.1")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.2")]
 
 [ComImport]
 [Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3")]

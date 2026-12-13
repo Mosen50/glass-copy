@@ -543,6 +543,11 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                 TryElementAndAncestors(focus, walker, root, 16, update.MaxArea, rects);
                 if (rects.Count == 0)
                     TryDescendants(focus, walker, update.MaxArea, rects);
+
+                // 1.5 Fast-path for single-line inputs (Chrome/Edge address bar, search bars, Explorer path bar)
+                // where TextPattern.GetBoundingRectangles() returns empty and scanning the whole page would time out.
+                if (rects.Count == 0)
+                    TrySingleLineInputBounds(focus, update.MaxArea, rects);
             }
 
             // 2. Try AutomationElement at the drag release point (works even when focus is elsewhere)
@@ -600,6 +605,25 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         if (GetForegroundWindow() != update.Foreground)
             rects.Clear();
         return rects;
+    }
+
+    private static void TrySingleLineInputBounds(AutomationElement element, double maxArea, List<Rect> rects)
+    {
+        try
+        {
+            ControlType ct = element.Current.ControlType;
+            if (ct != ControlType.Edit && ct != ControlType.ComboBox)
+                return;
+
+            Rect bounds = element.Current.BoundingRectangle;
+            if (IsUsable(bounds, maxArea)
+                && bounds.Height >= 14.0 && bounds.Height <= 84.0
+                && bounds.Width >= 36.0 && bounds.Width <= 2600.0)
+            {
+                rects.Add(bounds);
+            }
+        }
+        catch { }
     }
 
     private static void TryElementAndAncestors(
