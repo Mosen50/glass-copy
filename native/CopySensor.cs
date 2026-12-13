@@ -294,8 +294,6 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         long now = clock.ElapsedMilliseconds;
         if ((!anyCopy && now - lastShortcut > ShortcutWindowMs) || !IsClipboardFormatAvailable(UnicodeText))
             return;
-        if (!anyCopy)
-            lastShortcut = -ShortcutWindowMs - 1;
 
         IntPtr foreground = GetForegroundWindow();
         PixelPoint cursor;
@@ -385,8 +383,6 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     {
         for (int attempt = 0; attempt < 5; attempt++)
         {
-            if (sequence != 0 && GetClipboardSequenceNumber() != sequence)
-                return null;
             if (!OpenClipboard(IntPtr.Zero))
             {
                 Thread.Sleep(10);
@@ -395,8 +391,6 @@ internal sealed class CopySensor : NativeWindow, IDisposable
 
             try
             {
-                if (sequence != 0 && GetClipboardSequenceNumber() != sequence)
-                    return null;
                 IntPtr data = GetClipboardData(UnicodeText);
                 if (data == IntPtr.Zero)
                     return null;
@@ -479,6 +473,8 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         }
         json.AppendFormat(CultureInfo.InvariantCulture, "],\"cursor\":{{\"x\":{0},\"y\":{1}}}}}",
             update.Cursor.X, update.Cursor.Y);
+        if (!anyCopy)
+            Interlocked.Exchange(ref lastShortcut, -ShortcutWindowMs - 1);
         Console.WriteLine(json.ToString());
     }
 
@@ -566,7 +562,11 @@ internal sealed class CopySensor : NativeWindow, IDisposable
             {
                 AutomationElement atCursor = AutomationElement.FromPoint(new Point(update.Cursor.X, update.Cursor.Y));
                 if (atCursor != null)
+                {
                     TryElementAndAncestors(atCursor, walker, root, 14, update.MaxArea, rects);
+                    if (rects.Count == 0)
+                        TrySingleLineInputBounds(atCursor, update.MaxArea, rects);
+                }
             }
 
             // 4. Search ALL TextPattern providers in the foreground window (FindFirst stops at empty inputs!)
@@ -611,16 +611,23 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     {
         try
         {
-            ControlType ct = element.Current.ControlType;
-            if (ct != ControlType.Edit && ct != ControlType.ComboBox)
-                return;
-
-            Rect bounds = element.Current.BoundingRectangle;
-            if (IsUsable(bounds, maxArea)
-                && bounds.Height >= 14.0 && bounds.Height <= 84.0
-                && bounds.Width >= 36.0 && bounds.Width <= 2600.0)
+            TreeWalker walker = TreeWalker.RawViewWalker;
+            AutomationElement current = element;
+            for (int depth = 0; current != null && depth <= 2; depth++)
             {
-                rects.Add(bounds);
+                ControlType ct = current.Current.ControlType;
+                if (ct == ControlType.Edit || ct == ControlType.ComboBox)
+                {
+                    Rect bounds = current.Current.BoundingRectangle;
+                    if (IsUsable(bounds, maxArea)
+                        && bounds.Height >= 14.0 && bounds.Height <= 84.0
+                        && bounds.Width >= 36.0 && bounds.Width <= 2600.0)
+                    {
+                        rects.Add(bounds);
+                        return;
+                    }
+                }
+                current = walker.GetParent(current);
             }
         }
         catch { }
