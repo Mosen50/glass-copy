@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,6 +17,11 @@ using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using WpfApplication = System.Windows.Application;
+using PhysicalPoint = System.Drawing.Point;
+using PhysicalRect = System.Windows.Rect;
+
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.0")]
 
 [ComImport]
 [Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3")]
@@ -118,6 +124,9 @@ internal sealed class GlassCopyHost
     private const string VirtualHost = "glasscopy.local";
     private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunRegName = "GlassCopy";
+    private const string ShowStudioEventName = @"Local\GlassCopy_ShowStudio_Event";
+    private const int BackdropPadding = 20;
+    private const int PngSizeLimit = 180 * 1024;
     private const int SmXVirtualScreen = 76;
     private const int SmYVirtualScreen = 77;
     private const int SmCxVirtualScreen = 78;
@@ -140,7 +149,7 @@ internal sealed class GlassCopyHost
     private readonly string distDir;
     private readonly string userDataDir;
     private readonly string settingsFile;
-    private readonly bool startInBackground;
+    private bool showStudioOnStartup;
 
     private WpfApplication wpfApp;
     private CoreWebView2Environment webEnv;
@@ -167,6 +176,7 @@ internal sealed class GlassCopyHost
     private bool studioReady;
 
     private NotifyIcon trayIcon;
+    private Icon appIcon;
     private ToolStripMenuItem pauseMenuItem;
     private ToolStripMenuItem startupMenuItem;
     private Process sensorProcess;
@@ -180,27 +190,26 @@ internal sealed class GlassCopyHost
     {
         EnableDpiAwareness();
 
+        bool background = Array.Exists(args, arg => string.Equals(arg, "--background", StringComparison.OrdinalIgnoreCase));
         bool createdNew;
+        // Publish the event before the mutex so an immediate relaunch can signal during startup.
+        using (var showStudio = new EventWaitHandle(false, EventResetMode.AutoReset, ShowStudioEventName))
         using (var mutex = new Mutex(true, "Local\\GlassCopy_WebView2_SingleInstance", out createdNew))
         {
             if (!createdNew)
-                return;
-
-            bool bg = false;
-            foreach (string arg in args)
             {
-                if (string.Equals(arg, "--background", StringComparison.OrdinalIgnoreCase))
-                    bg = true;
+                if (!background) showStudio.Set();
+                return;
             }
 
-            var host = new GlassCopyHost(bg);
-            host.Run();
+            var host = new GlassCopyHost(background);
+            host.Run(showStudio);
         }
     }
 
     private GlassCopyHost(bool background)
     {
-        startInBackground = background;
+        showStudioOnStartup = !background;
         appDir = AppDomain.CurrentDomain.BaseDirectory;
         distDir = ResolveDistDir(appDir);
         userDataDir = Path.Combine(
@@ -240,7 +249,7 @@ internal sealed class GlassCopyHost
         return null;
     }
 
-    private void Run()
+    private void Run(EventWaitHandle showStudio)
     {
         LoadSettings();
 
@@ -248,7 +257,25 @@ internal sealed class GlassCopyHost
         wpfApp.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         wpfApp.Startup += OnWpfStartup;
         wpfApp.Exit += OnWpfExit;
-        wpfApp.Run();
+        using (var quit = new ManualResetEvent(false))
+        {
+            var listener = new Thread(() =>
+            {
+                var signals = new WaitHandle[] { quit, showStudio };
+                while (WaitHandle.WaitAny(signals) == 1)
+                    wpfApp.Dispatcher.BeginInvoke(new Action(ShowStudio));
+            }) { IsBackground = true, Name = "GlassCopy Studio wake-up" };
+            listener.Start();
+            try
+            {
+                wpfApp.Run();
+            }
+            finally
+            {
+                quit.Set();
+                listener.Join();
+            }
+        }
     }
 
     private async void OnWpfStartup(object sender, StartupEventArgs e)
@@ -269,7 +296,7 @@ internal sealed class GlassCopyHost
 
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-            if (!startInBackground)
+            if (showStudioOnStartup)
                 ShowStudio();
         }
         catch (Exception ex)
@@ -303,6 +330,11 @@ internal sealed class GlassCopyHost
             trayIcon.Visible = false;
             trayIcon.Dispose();
             trayIcon = null;
+        }
+        if (appIcon != null)
+        {
+            appIcon.Dispose();
+            appIcon = null;
         }
     }
 
@@ -357,7 +389,11 @@ internal sealed class GlassCopyHost
     onSettingsChange: function(cb) { settingsListeners.add(cb); return function() { settingsListeners.delete(cb); }; },
     getSettings: function() { return invoke('get-settings', null); },
     updateSettings: function(partial) { return invoke('update-settings', partial); },
-    triggerDemo: function(payload) { return invoke('trigger-demo', payload || null); },
+    triggerDemo: function(payload) {
+      return invoke('trigger-demo', payload && Object.assign({}, payload, {
+        screenX: window.screenX, screenY: window.screenY
+      }));
+    },
     windowControls: {
       minimize: function() { window.chrome.webview.postMessage({ type: 'window', action: 'minimize' }); },
       close: function() { window.chrome.webview.postMessage({ type: 'window', action: 'close' }); },
@@ -454,6 +490,7 @@ internal sealed class GlassCopyHost
 
     private void UpdateOverlayBounds()
     {
+        ++eventCounter;
         RefreshVirtualScreenMetrics();
         if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
         {
@@ -512,6 +549,8 @@ internal sealed class GlassCopyHost
             WindowStyle = WindowStyle.None,
             ResizeMode = ResizeMode.CanResize,
             WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            Icon = Imaging.CreateBitmapSourceFromHIcon(
+                appIcon.Handle, Int32Rect.Empty, System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions()),
             Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(9, 12, 18))
         };
 
@@ -564,7 +603,12 @@ internal sealed class GlassCopyHost
 
     private void ShowStudio()
     {
-        if (studioWindow == null || quitting) return;
+        if (quitting) return;
+        if (studioWindow == null)
+        {
+            showStudioOnStartup = true;
+            return;
+        }
         if (studioWindow.WindowState == WindowState.Minimized)
             studioWindow.WindowState = WindowState.Normal;
         studioWindow.Show();
@@ -648,54 +692,51 @@ internal sealed class GlassCopyHost
 
     private void TriggerDemo(Dictionary<string, object> payload)
     {
-        UpdateOverlayScale();
-        double originDipX = overlayPhysX / overlayScale;
-        double originDipY = overlayPhysY / overlayScale;
-        var rects = new List<Dictionary<string, object>>();
+        double studioScale = 1.0;
+        double offsetX = 0;
+        double offsetY = 0;
 
-        if (payload != null && payload.ContainsKey("rects"))
+        if (payload != null && studioWebView != null && studioWebView.IsVisible)
         {
-            var rawRects = payload["rects"] as System.Collections.ArrayList;
-            if (rawRects != null)
+            IntPtr studioHwnd = new WindowInteropHelper(studioWindow).Handle;
+            try
             {
-                foreach (object item in rawRects)
-                {
-                    var r = item as Dictionary<string, object>;
-                    if (r == null) continue;
-                    double x = ToDouble(r, "x") - originDipX;
-                    double y = ToDouble(r, "y") - originDipY;
-                    double w = ToDouble(r, "w");
-                    double h = ToDouble(r, "h");
-                    if (w > 0 && h > 0)
-                    {
-                        rects.Add(new Dictionary<string, object>
-                        {
-                            { "x", x }, { "y", y }, { "w", w }, { "h", h }
-                        });
-                    }
-                }
+                uint dpi = GetDpiForWindow(studioHwnd);
+                if (dpi != 0) studioScale = dpi / 96.0;
             }
+            catch (EntryPointNotFoundException)
+            {
+                studioScale = PresentationSource.FromVisual(studioWebView).CompositionTarget.TransformToDevice.M11;
+            }
+
+            // The renderer adds window.screenX/Y to its viewport coordinates.
+            // Anchor the viewport at the physical WebView origin on the Studio monitor.
+            System.Windows.Point origin = studioWebView.PointToScreen(new System.Windows.Point());
+            offsetX = origin.X - ToDouble(payload, "screenX") * studioScale;
+            offsetY = origin.Y - ToDouble(payload, "screenY") * studioScale;
         }
 
+        var rects = ReadPhysicalRects(payload, studioScale, offsetX, offsetY);
         if (rects.Count == 0)
         {
-            double cx = (SystemParameters.PrimaryScreenWidth - 320) / 2.0 - originDipX;
-            double cy = (SystemParameters.PrimaryScreenHeight - 36) / 2.0 - originDipY;
-            rects.Add(new Dictionary<string, object>
-            {
-                { "x", cx }, { "y", cy }, { "w", 320.0 }, { "h", 36.0 }
-            });
+            UpdateOverlayScale();
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            double width = 320 * overlayScale;
+            double height = 36 * overlayScale;
+            rects.Add(new PhysicalRect(area.X + (area.Width - width) / 2,
+                area.Y + (area.Height - height) / 2, width, height));
         }
 
-        double curX = (double)rects[0]["x"] + (double)rects[0]["w"] / 2.0;
-        double curY = (double)rects[0]["y"] + (double)rects[0]["h"] / 2.0;
-        if (payload != null && payload.ContainsKey("cursor"))
+        double curX = rects[0].X + rects[0].Width / 2;
+        double curY = rects[0].Y + rects[0].Height / 2;
+        object cursor;
+        if (payload != null && payload.TryGetValue("cursor", out cursor))
         {
-            var c = payload["cursor"] as Dictionary<string, object>;
-            if (c != null)
+            var point = cursor as Dictionary<string, object>;
+            if (point != null)
             {
-                curX = ToDouble(c, "x") - originDipX;
-                curY = ToDouble(c, "y") - originDipY;
+                curX = ToDouble(point, "x") * studioScale + offsetX;
+                curY = ToDouble(point, "y") * studioScale + offsetY;
             }
         }
 
@@ -706,29 +747,153 @@ internal sealed class GlassCopyHost
         DispatchOverlayCopy("demo", text, text.Length, rects, curX, curY);
     }
 
-    private void DispatchOverlayCopy(
+    private static List<PhysicalRect> ReadPhysicalRects(
+        Dictionary<string, object> message, double scale, double offsetX, double offsetY)
+    {
+        var rects = new List<PhysicalRect>();
+        object value;
+        if (message == null || !message.TryGetValue("rects", out value)) return rects;
+        var rawRects = value as System.Collections.IList;
+        if (rawRects == null) return rects;
+
+        foreach (object item in rawRects)
+        {
+            var rect = item as Dictionary<string, object>;
+            if (rect == null) continue;
+            double w = ToDouble(rect, "w") * scale;
+            double h = ToDouble(rect, "h") * scale;
+            if (w > 0 && h > 0)
+                rects.Add(new PhysicalRect(ToDouble(rect, "x") * scale + offsetX,
+                    ToDouble(rect, "y") * scale + offsetY, w, h));
+        }
+        return rects;
+    }
+
+    private Dictionary<string, object> ToOverlayRect(double x, double y, double w, double h)
+    {
+        return new Dictionary<string, object>
+        {
+            { "x", (x - overlayPhysX) / overlayScale },
+            { "y", (y - overlayPhysY) / overlayScale },
+            { "w", w / overlayScale },
+            { "h", h / overlayScale }
+        };
+    }
+
+    private Bitmap CaptureBackdrop(List<PhysicalRect> rects, out Rectangle bounds)
+    {
+        bounds = Rectangle.Empty;
+        if (rects.Count == 0 || overlayHwndHost == null || overlayHwndHost.Handle == IntPtr.Zero ||
+            IsWindowVisible(overlayHwndHost.Handle))
+            return null;
+
+        PhysicalRect union = rects[0];
+        for (int i = 1; i < rects.Count; i++)
+            union.Union(rects[i]);
+        union.Inflate(BackdropPadding, BackdropPadding);
+        union.Intersect(new PhysicalRect(overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH));
+        if (union.IsEmpty) return null;
+
+        bounds = Rectangle.FromLTRB((int)Math.Floor(union.Left), (int)Math.Floor(union.Top),
+            (int)Math.Ceiling(union.Right), (int)Math.Ceiling(union.Bottom));
+        if (bounds.Width < 16 || bounds.Height < 16 || bounds.Width > 1600 || bounds.Height > 900 ||
+            bounds.Width * bounds.Height > 900000)
+            return null;
+
+        Bitmap bitmap = null;
+        try
+        {
+            bitmap = new Bitmap(bounds.Width, bounds.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+                graphics.CopyFromScreen(bounds.Location, PhysicalPoint.Empty, bounds.Size);
+            return bitmap;
+        }
+        catch
+        {
+            if (bitmap != null) bitmap.Dispose();
+            return null;
+        }
+    }
+
+    private static string EncodeBackdrop(Bitmap bitmap)
+    {
+        using (bitmap)
+        using (var stream = new MemoryStream())
+        {
+            try
+            {
+                bitmap.Save(stream, ImageFormat.Png);
+                string mimeType = "image/png";
+                if (stream.Length > PngSizeLimit)
+                {
+                    stream.SetLength(0);
+                    bitmap.Save(stream, ImageFormat.Jpeg);
+                    mimeType = "image/jpeg";
+                }
+                return "data:" + mimeType + ";base64," +
+                    Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private async void DispatchOverlayCopy(
         string source,
         string text,
         int charCount,
-        List<Dictionary<string, object>> localRects,
-        double localCurX,
-        double localCurY)
+        List<PhysicalRect> physicalRects,
+        double cursorX,
+        double cursorY)
     {
-        if (!overlayReady || overlayCore == null) return;
-        ShowOverlayTemporarily(1300);
+        if (quitting || !overlayReady || overlayCore == null) return;
+        UpdateOverlayScale();
+        long id = ++eventCounter;
+
+        var localRects = new List<Dictionary<string, object>>(physicalRects.Count);
+        foreach (PhysicalRect rect in physicalRects)
+            localRects.Add(ToOverlayRect(rect.X, rect.Y, rect.Width, rect.Height));
+        var center = physicalRects.Count > 0
+            ? new PhysicalPoint((int)Math.Floor(physicalRects[0].X + physicalRects[0].Width / 2),
+                (int)Math.Floor(physicalRects[0].Y + physicalRects[0].Height / 2))
+            : new PhysicalPoint((int)cursorX, (int)cursorY);
+        Rectangle area = Screen.FromPoint(center).WorkingArea;
 
         var copyEvent = new Dictionary<string, object>
         {
             { "type", "copy" },
-            { "id", Interlocked.Increment(ref eventCounter) },
+            { "id", id },
             { "timestamp", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() },
             { "source", source },
             { "text", text ?? "" },
             { "charCount", charCount },
             { "rects", localRects },
-            { "cursor", new Dictionary<string, object> { { "x", localCurX }, { "y", localCurY } } }
+            { "cursor", new Dictionary<string, object>
+                {
+                    { "x", (cursorX - overlayPhysX) / overlayScale },
+                    { "y", (cursorY - overlayPhysY) / overlayScale }
+                } },
+            { "monitorBounds", ToOverlayRect(area.X, area.Y, area.Width, area.Height) }
         };
 
+        Rectangle captureBounds;
+        Bitmap bitmap = CaptureBackdrop(physicalRects, out captureBounds);
+        if (bitmap != null)
+        {
+            var backdrop = ToOverlayRect(captureBounds.X, captureBounds.Y, captureBounds.Width, captureBounds.Height);
+            // Encoding can take longer than the desktop blit, especially over photos.
+            string dataUrl = await Task.Run(() => EncodeBackdrop(bitmap));
+            if (quitting || id != eventCounter) return;
+            if (dataUrl != null)
+            {
+                backdrop.Add("dataUrl", dataUrl);
+                copyEvent.Add("backdrop", backdrop);
+            }
+        }
+
+        ShowOverlayTemporarily(1300);
         PostToCore(overlayCore, new Dictionary<string, object>
         {
             { "type", "copy-event" },
@@ -806,6 +971,7 @@ internal sealed class GlassCopyHost
 
     private void HideOverlayImmediately()
     {
+        ++eventCounter;
         if (hideOverlayCts != null)
         {
             try { hideOverlayCts.Cancel(); hideOverlayCts.Dispose(); } catch { }
@@ -837,6 +1003,8 @@ internal sealed class GlassCopyHost
             {
                 wpfApp.Dispatcher.BeginInvoke(new Action(() =>
                 {
+                    if (quitting || Interlocked.Read(ref sensorGeneration) != gen) return;
+                    ++eventCounter;
                     if (overlayReady && overlayCore != null && hideOverlayCts != null)
                     {
                         PostToCore(overlayCore, new Dictionary<string, object> { { "type", "dismiss" } });
@@ -852,7 +1020,6 @@ internal sealed class GlassCopyHost
         string source = msg.ContainsKey("source") ? Convert.ToString(msg["source"]) : "cursor";
         string text = msg.ContainsKey("text") ? Convert.ToString(msg["text"]) : "";
         int charCount = msg.ContainsKey("charCount") ? Convert.ToInt32(msg["charCount"]) : text.Length;
-        var rawRects = msg.ContainsKey("rects") ? msg["rects"] as System.Collections.ArrayList : null;
         var rawCursor = msg.ContainsKey("cursor") ? msg["cursor"] as Dictionary<string, object> : null;
 
         if (wpfApp != null && !quitting)
@@ -860,41 +1027,26 @@ internal sealed class GlassCopyHost
             wpfApp.Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (!settings.enabled || Interlocked.Read(ref sensorGeneration) != gen) return;
-                UpdateOverlayScale();
-                var localRects = new List<Dictionary<string, object>>();
-                if (rawRects != null)
-                {
-                    foreach (object item in rawRects)
-                    {
-                        var r = item as Dictionary<string, object>;
-                        if (r == null) continue;
-                        double x = (ToDouble(r, "x") - overlayPhysX) / overlayScale;
-                        double y = (ToDouble(r, "y") - overlayPhysY) / overlayScale;
-                        double w = ToDouble(r, "w") / overlayScale;
-                        double h = ToDouble(r, "h") / overlayScale;
-                        if (w > 0 && h > 0)
-                        {
-                            localRects.Add(new Dictionary<string, object>
-                            {
-                                { "x", x }, { "y", y }, { "w", w }, { "h", h }
-                            });
-                        }
-                    }
-                }
-
-                double cx = rawCursor != null ? (ToDouble(rawCursor, "x") - overlayPhysX) / overlayScale : 0;
-                double cy = rawCursor != null ? (ToDouble(rawCursor, "y") - overlayPhysY) / overlayScale : 0;
-                DispatchOverlayCopy(source, text, charCount, localRects, cx, cy);
+                NativePoint cursor = new NativePoint();
+                if (rawCursor == null) GetCursorPos(out cursor);
+                DispatchOverlayCopy(source, text, charCount, ReadPhysicalRects(msg, 1, 0, 0),
+                    rawCursor != null ? ToDouble(rawCursor, "x") : cursor.X,
+                    rawCursor != null ? ToDouble(rawCursor, "y") : cursor.Y);
             }));
         }
     }
 
     private void SetupTray()
     {
+        try { appIcon = Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath); }
+        catch (ArgumentException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+        if (appIcon == null) appIcon = CreateTrayIcon();
+
         trayIcon = new NotifyIcon
         {
             Text = "GlassCopy",
-            Icon = CreateTrayIcon(),
+            Icon = appIcon,
             Visible = true
         };
         trayIcon.MouseClick += (s, e) =>
@@ -1122,6 +1274,8 @@ internal sealed class GlassCopyHost
     private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")]

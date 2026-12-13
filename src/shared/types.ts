@@ -18,6 +18,14 @@ export interface Point {
   y: number;
 }
 
+export interface BackdropSnapshot {
+  dataUrl: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface CopyEventPayload {
   type: 'copy';
   id: number;
@@ -27,6 +35,8 @@ export interface CopyEventPayload {
   charCount: number;
   rects: Rect[];
   cursor: Point;
+  monitorBounds?: Rect;
+  backdrop?: BackdropSnapshot | null;
 }
 
 export interface GlassCopySettings {

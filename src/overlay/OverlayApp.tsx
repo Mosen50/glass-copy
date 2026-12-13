@@ -30,38 +30,38 @@ interface SvgThemePalette {
 
 const SVG_PALETTES: Record<GlassThemeId, SvgThemePalette> = {
   'liquid-clear': {
-    fillStart: 'rgba(255, 255, 255, 0.22)',
-    fillMid: 'rgba(215, 236, 255, 0.08)',
-    fillEnd: 'rgba(255, 255, 255, 0.16)',
-    strokeOuter: 'rgba(255, 255, 255, 0.85)',
-    strokeInner: 'rgba(255, 255, 255, 0.42)',
+    fillStart: 'rgba(255, 255, 255, 0.2)',
+    fillMid: 'rgba(215, 236, 255, 0.07)',
+    fillEnd: 'rgba(255, 255, 255, 0.15)',
+    strokeOuter: 'rgba(255, 255, 255, 0.88)',
+    strokeInner: 'rgba(255, 255, 255, 0.45)',
     glowColor: 'rgba(147, 197, 253, 0.55)',
     sheenMid: 'rgba(255, 255, 255, 0.72)',
   },
   'prism-frost': {
-    fillStart: 'rgba(165, 243, 252, 0.2)',
-    fillMid: 'rgba(244, 180, 255, 0.12)',
-    fillEnd: 'rgba(186, 230, 253, 0.22)',
+    fillStart: 'rgba(165, 243, 252, 0.18)',
+    fillMid: 'rgba(244, 180, 255, 0.11)',
+    fillEnd: 'rgba(186, 230, 253, 0.2)',
     strokeOuter: 'rgba(248, 250, 252, 0.92)',
-    strokeInner: 'rgba(224, 242, 254, 0.5)',
+    strokeInner: 'rgba(224, 242, 254, 0.52)',
     glowColor: 'rgba(192, 132, 252, 0.55)',
     sheenMid: 'rgba(255, 255, 255, 0.85)',
-    prismLeft: 'rgba(56, 189, 248, 0.7)',
-    prismRight: 'rgba(232, 121, 249, 0.65)',
+    prismLeft: 'rgba(56, 189, 248, 0.72)',
+    prismRight: 'rgba(232, 121, 249, 0.68)',
   },
   'aurora-glass': {
-    fillStart: 'rgba(110, 231, 183, 0.2)',
-    fillMid: 'rgba(56, 189, 248, 0.12)',
-    fillEnd: 'rgba(167, 243, 208, 0.18)',
-    strokeOuter: 'rgba(209, 250, 229, 0.88)',
+    fillStart: 'rgba(110, 231, 183, 0.18)',
+    fillMid: 'rgba(56, 189, 248, 0.11)',
+    fillEnd: 'rgba(167, 243, 208, 0.17)',
+    strokeOuter: 'rgba(209, 250, 229, 0.9)',
     strokeInner: 'rgba(110, 231, 183, 0.48)',
     glowColor: 'rgba(52, 211, 153, 0.55)',
     sheenMid: 'rgba(236, 253, 245, 0.78)',
   },
   'obsidian-glass': {
-    fillStart: 'rgba(15, 23, 42, 0.3)',
-    fillMid: 'rgba(30, 41, 59, 0.16)',
-    fillEnd: 'rgba(15, 23, 42, 0.24)',
+    fillStart: 'rgba(15, 23, 42, 0.28)',
+    fillMid: 'rgba(30, 41, 59, 0.14)',
+    fillEnd: 'rgba(15, 23, 42, 0.22)',
     strokeOuter: 'rgba(226, 232, 240, 0.86)',
     strokeInner: 'rgba(255, 255, 255, 0.36)',
     glowColor: 'rgba(148, 163, 184, 0.45)',
@@ -80,9 +80,16 @@ function padRect(rect: Rect): Rect {
   };
 }
 
-function computeBadgePosition(rects: Rect[], cursor: { x: number; y: number }): { x: number; y: number } {
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+function computeBadgePosition(
+  rects: Rect[],
+  cursor: { x: number; y: number },
+  monitorBounds?: Rect
+): { x: number; y: number } {
+  const bounds: Rect =
+    monitorBounds && monitorBounds.w > 80 && monitorBounds.h > 80
+      ? monitorBounds
+      : { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+
   const pillApproxW = 148;
   const pillApproxH = 30;
 
@@ -108,13 +115,18 @@ function computeBadgePosition(rects: Rect[], cursor: { x: number; y: number }): 
     anchorX = topCount > 0 ? sumCenterX / topCount : rects[0].x + rects[0].w / 2;
     anchorY = minY - 38;
 
-    if (anchorY < 10) {
+    if (anchorY < bounds.y + 10) {
       anchorY = maxY + 10;
     }
   }
 
-  const clampedX = Math.max(14, Math.min(vw - pillApproxW - 14, anchorX - pillApproxW / 2));
-  const clampedY = Math.max(10, Math.min(vh - pillApproxH - 10, anchorY));
+  const minX = bounds.x + 12;
+  const maxX = Math.max(minX, bounds.x + bounds.w - pillApproxW - 12);
+  const minYClamp = bounds.y + 10;
+  const maxYClamp = Math.max(minYClamp, bounds.y + bounds.h - pillApproxH - 10);
+
+  const clampedX = Math.max(minX, Math.min(maxX, anchorX - pillApproxW / 2));
+  const clampedY = Math.max(minYClamp, Math.min(maxYClamp, anchorY));
   return { x: Math.round(clampedX), y: Math.round(clampedY) };
 }
 
@@ -200,16 +212,39 @@ export const OverlayApp: React.FC = () => {
 
   const badgePos = useMemo(() => {
     if (!burst) return { x: 0, y: 0 };
-    return computeBadgePosition(paddedRects, burst.event.cursor);
+    return computeBadgePosition(paddedRects, burst.event.cursor, burst.event.monitorBounds);
   }, [burst, paddedRects]);
 
   const svgPad = 24;
+  const backdrop = burst?.event.backdrop ?? null;
 
   return (
     <div className="overlay-stage" aria-hidden="true">
-      {/* Apple Liquid Glass SVG Optical Refraction & Soft Glow Filters */}
+      {/* Apple Liquid Glass SVG Optical Refraction, Backdrop Lens & Glow Filters */}
       <svg width="0" height="0" style={{ position: 'absolute' }}>
         <defs>
+          {/* True optical backdrop lens filter (refracts + softly frosts real underlying pixels) */}
+          <filter id="liquid-backdrop-lens" x="-10%" y="-10%" width="120%" height="120%">
+            <feGaussianBlur in="SourceGraphic" stdDeviation="1.05" result="soft" />
+            <feTurbulence
+              type="fractalNoise"
+              baseFrequency="0.013 0.019"
+              numOctaves="2"
+              seed="11"
+              result="lensNoise"
+            />
+            <feDisplacementMap
+              in="soft"
+              in2="lensNoise"
+              scale="3.6"
+              xChannelSelector="R"
+              yChannelSelector="G"
+              result="refracted"
+            />
+            <feColorMatrix in="refracted" type="saturate" values="1.28" />
+          </filter>
+
+          {/* Specular rim organic refraction */}
           <filter id="liquid-glass-refract" x="-15%" y="-15%" width="130%" height="130%">
             <feTurbulence
               type="fractalNoise"
@@ -227,15 +262,18 @@ export const OverlayApp: React.FC = () => {
               yChannelSelector="G"
             />
           </filter>
+
           <filter id="liquid-glass-glow" x="-25%" y="-25%" width="150%" height="150%">
             <feDropShadow dx="0" dy="6" stdDeviation="8" floodColor="rgba(0,0,0,0.34)" />
             <feDropShadow dx="0" dy="0" stdDeviation="6" floodColor={palette.glowColor} />
           </filter>
+
           <linearGradient id="liquid-fill-grad" x1="0%" y1="0%" x2="100%" y2="100%">
             <stop offset="0%" stopColor={palette.fillStart} />
             <stop offset="50%" stopColor={palette.fillMid} />
             <stop offset="100%" stopColor={palette.fillEnd} />
           </linearGradient>
+
           <linearGradient id="liquid-sheen-grad" x1="0%" y1="0%" x2="100%" y2="18%">
             <stop offset="0%" stopColor="rgba(255,255,255,0)" />
             <stop offset="36%" stopColor="rgba(255,255,255,0)" />
@@ -246,6 +284,7 @@ export const OverlayApp: React.FC = () => {
         </defs>
       </svg>
 
+      {/* Irregular Liquid Glass Selection Silhouettes */}
       <AnimatePresence mode="sync">
         {burst && (
           <motion.div
@@ -258,10 +297,9 @@ export const OverlayApp: React.FC = () => {
             }}
             style={{ position: 'fixed', inset: 0 }}
           >
-            {/* Unified Irregular Apple Liquid Glass Silhouettes */}
             {glassShapes.map((shape, idx) => {
               const clipId = `glass-clip-${burst.uid}-${idx}`;
-              const staggerDelay = Math.min(idx * 0.03, 0.12);
+              const staggerDelay = Math.min(idx * 0.025, 0.1);
               const { x, y, w, h } = shape.bounds;
               const sheenWidth = Math.max(90, Math.round(w * 0.55));
 
@@ -273,8 +311,8 @@ export const OverlayApp: React.FC = () => {
                   viewBox={`${-svgPad} ${-svgPad} ${w + svgPad * 2} ${h + svgPad * 2}`}
                   initial={{
                     opacity: 0,
-                    scale: 1.055,
-                    filter: 'blur(3px)',
+                    scale: 1.05,
+                    filter: 'blur(2.5px)',
                   }}
                   animate={{
                     opacity: 1,
@@ -284,7 +322,7 @@ export const OverlayApp: React.FC = () => {
                   exit={{
                     opacity: 0,
                     scale: 0.975,
-                    filter: 'blur(2.5px)',
+                    filter: 'blur(2px)',
                     transition: {
                       duration: spring.exitDuration,
                       ease: [0.32, 0.72, 0, 1],
@@ -310,7 +348,23 @@ export const OverlayApp: React.FC = () => {
                     </clipPath>
                   </defs>
 
-                  {/* Soft ambient shadow + glass body fill */}
+                  {/* Real underlying desktop pixels refracted & vibrancy-boosted inside the glass lens */}
+                  {backdrop && backdrop.dataUrl && (
+                    <g clipPath={`url(#${clipId})`}>
+                      <image
+                        href={backdrop.dataUrl}
+                        x={backdrop.x - x}
+                        y={backdrop.y - y}
+                        width={backdrop.w}
+                        height={backdrop.h}
+                        preserveAspectRatio="none"
+                        filter="url(#liquid-backdrop-lens)"
+                        opacity="0.92"
+                      />
+                    </g>
+                  )}
+
+                  {/* Soft ambient shadow + glass body tint */}
                   <path
                     d={shape.path}
                     fill="url(#liquid-fill-grad)"
@@ -326,7 +380,7 @@ export const OverlayApp: React.FC = () => {
                         stroke={palette.prismLeft}
                         strokeWidth="1.6"
                         transform="translate(-1.2, 0)"
-                        opacity="0.7"
+                        opacity="0.72"
                       />
                       <path
                         d={shape.path}
@@ -334,7 +388,7 @@ export const OverlayApp: React.FC = () => {
                         stroke={palette.prismRight}
                         strokeWidth="1.6"
                         transform="translate(1.2, 0)"
-                        opacity="0.65"
+                        opacity="0.68"
                       />
                     </>
                   )}
@@ -393,7 +447,7 @@ export const OverlayApp: React.FC = () => {
                 className="glass-cursor-ring"
                 initial={{ opacity: 0.9, scale: 0.4 }}
                 animate={{ opacity: 0, scale: 2.4 }}
-                transition={{ duration: 0.52, ease: [0.22, 1, 0.36, 1] }}
+                transition={{ duration: 0.46, ease: [0.22, 1, 0.36, 1] }}
                 style={{
                   left: burst.event.cursor.x - 18,
                   top: burst.event.cursor.y - 18,
@@ -404,55 +458,72 @@ export const OverlayApp: React.FC = () => {
                 }}
               />
             )}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-            {/* Floating Apple Liquid Glass "Copied" Micro-Pill */}
-            {settings.showBadge && (
-              <motion.div
-                className="glass-copied-pill"
-                initial={{ opacity: 0, y: 8, scale: 0.88, filter: 'blur(4px)' }}
-                animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-                exit={{
-                  opacity: 0,
-                  y: -5,
-                  scale: 0.94,
-                  filter: 'blur(3px)',
-                  transition: { duration: spring.exitDuration, ease: [0.32, 0.72, 0, 1] },
-                }}
-                transition={{
-                  opacity: { duration: 0.16, ease: 'easeOut' },
-                  filter: { duration: 0.2, ease: 'easeOut' },
-                  y: { ...spring.enter, delay: 0.03 },
-                  scale: { ...spring.enter, delay: 0.03 },
-                }}
-                style={{
-                  left: badgePos.x,
-                  top: badgePos.y,
-                  background: theme.badgeBg,
-                  color: theme.badgeText,
-                  border: `1px solid ${theme.badgeBorder}`,
-                }}
-              >
-                <span className="glass-pill-check">
-                  <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-                    <motion.path
-                      d="M2.4 6.2L4.9 8.7L9.7 3.5"
-                      stroke={theme.accentDot}
-                      strokeWidth="1.9"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      initial={{ pathLength: 0, opacity: 0 }}
-                      animate={{ pathLength: 1, opacity: 1 }}
-                      transition={{ duration: 0.28, delay: 0.08, ease: [0.22, 1, 0.36, 1] }}
-                    />
-                  </svg>
-                </span>
-                <span>Copied</span>
-                {formatCharMeta(burst.event.charCount, burst.event.text) && (
-                  <span className="glass-pill-meta">
-                    {formatCharMeta(burst.event.charCount, burst.event.text)}
-                  </span>
-                )}
-              </motion.div>
+      {/* Dynamic Island-style Single Persistent "Copied" Pill (glides smoothly on rapid Ctrl+C!) */}
+      <AnimatePresence>
+        {burst && settings.showBadge && (
+          <motion.div
+            key="glass-copied-island"
+            className="glass-copied-pill"
+            initial={{
+              opacity: 0,
+              x: badgePos.x,
+              y: badgePos.y + 8,
+              scale: 0.88,
+              filter: 'blur(4px)',
+            }}
+            animate={{
+              opacity: 1,
+              x: badgePos.x,
+              y: badgePos.y,
+              scale: 1,
+              filter: 'blur(0px)',
+            }}
+            exit={{
+              opacity: 0,
+              y: badgePos.y - 5,
+              scale: 0.94,
+              filter: 'blur(3px)',
+              transition: { duration: spring.exitDuration, ease: [0.32, 0.72, 0, 1] },
+            }}
+            transition={{
+              opacity: { duration: 0.14, ease: 'easeOut' },
+              filter: { duration: 0.16, ease: 'easeOut' },
+              x: spring.enter,
+              y: spring.enter,
+              scale: spring.enter,
+            }}
+            style={{
+              left: 0,
+              top: 0,
+              background: theme.badgeBg,
+              color: theme.badgeText,
+              border: `1px solid ${theme.badgeBorder}`,
+            }}
+          >
+            <span className="glass-pill-check">
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                <motion.path
+                  key={`chk-${burst.uid}`}
+                  d="M2.4 6.2L4.9 8.7L9.7 3.5"
+                  stroke={theme.accentDot}
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  initial={{ pathLength: 0, opacity: 0 }}
+                  animate={{ pathLength: 1, opacity: 1 }}
+                  transition={{ duration: 0.24, delay: 0.04, ease: [0.22, 1, 0.36, 1] }}
+                />
+              </svg>
+            </span>
+            <span>Copied</span>
+            {formatCharMeta(burst.event.charCount, burst.event.text) && (
+              <span className="glass-pill-meta">
+                {formatCharMeta(burst.event.charCount, burst.event.text)}
+              </span>
             )}
           </motion.div>
         )}

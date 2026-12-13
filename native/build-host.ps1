@@ -14,15 +14,21 @@ $outDir = Join-Path $PSScriptRoot 'bin'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $outExe = Join-Path $outDir 'GlassCopy.exe'
 $source = Join-Path $PSScriptRoot 'GlassCopyHost.cs'
+$iconPath = Join-Path $PSScriptRoot 'GlassCopy.ico'
+if (!(Test-Path -LiteralPath $iconPath -PathType Leaf)) {
+  & (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\make-icon.ps1')
+}
 
 & $csc `
   /nologo `
+  /langversion:5 `
   /target:winexe `
   /platform:x64 `
   /optimize+ `
   /warn:4 `
   /warnaserror+ `
   "/out:$outExe" `
+  "/win32icon:$iconPath" `
   "/r:$wpf\PresentationFramework.dll" `
   "/r:$wpf\PresentationCore.dll" `
   "/r:$wpf\WindowsBase.dll" `
