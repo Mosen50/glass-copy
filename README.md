@@ -27,7 +27,7 @@
 
 ### 下载与使用（便携版）
 
-1. 前往 [Releases](https://github.com/Mosen50/glass-copy/releases) 下载最新的 `GlassCopy-v1.2.0-win-x64.zip`（**仅约 400 KB**，基于 Windows 系统自带 Edge WebView2）。
+1. 前往 [Releases](https://github.com/Mosen50/glass-copy/releases) 下载最新的 `GlassCopy-v1.2.1-win-x64.zip`（**仅约 445 KB**，基于 Windows 系统自带 Edge WebView2）。
 2. 解压到任意目录。
 3. 双击 `GlassCopy.exe` 启动，在任意应用选中文字按下 `Ctrl+C` 即可体验；关闭设置窗口后会自动隐藏到右下角系统托盘。
 
@@ -64,7 +64,7 @@ npm run package:win
 
 ### Download & Run (Portable)
 
-1. Download `GlassCopy-v1.2.0-win-x64.zip` (**~400 KB**, powered by Windows built-in Edge WebView2) from [Releases](https://github.com/Mosen50/glass-copy/releases).
+1. Download `GlassCopy-v1.2.1-win-x64.zip` (**~445 KB**, powered by Windows built-in Edge WebView2) from [Releases](https://github.com/Mosen50/glass-copy/releases).
 2. Extract to any folder.
 3. Double-click `GlassCopy.exe` (no Node.js required). Closing the studio window minimizes GlassCopy silently to the system tray.
 

@@ -223,12 +223,12 @@ export const OverlayApp: React.FC = () => {
       {/* Apple Liquid Glass SVG Optical Refraction, Backdrop Lens & Glow Filters */}
       <svg width="0" height="0" style={{ position: 'absolute' }}>
         <defs>
-          {/* True optical backdrop lens filter (refracts + softly frosts real underlying pixels) */}
+          {/* True optical bevel lens filter (applied strictly to outer glass rim via mask — text stays 100% sharp!) */}
           <filter id="liquid-backdrop-lens" x="-10%" y="-10%" width="120%" height="120%">
-            <feGaussianBlur in="SourceGraphic" stdDeviation="1.05" result="soft" />
+            <feGaussianBlur in="SourceGraphic" stdDeviation="0.8" result="soft" />
             <feTurbulence
               type="fractalNoise"
-              baseFrequency="0.013 0.019"
+              baseFrequency="0.018 0.024"
               numOctaves="2"
               seed="11"
               result="lensNoise"
@@ -236,12 +236,12 @@ export const OverlayApp: React.FC = () => {
             <feDisplacementMap
               in="soft"
               in2="lensNoise"
-              scale="3.6"
+              scale="4.2"
               xChannelSelector="R"
               yChannelSelector="G"
               result="refracted"
             />
-            <feColorMatrix in="refracted" type="saturate" values="1.28" />
+            <feColorMatrix in="refracted" type="saturate" values="1.45" />
           </filter>
 
           {/* Specular rim organic refraction */}
@@ -299,6 +299,7 @@ export const OverlayApp: React.FC = () => {
           >
             {glassShapes.map((shape, idx) => {
               const clipId = `glass-clip-${burst.uid}-${idx}`;
+              const rimMaskId = `glass-rim-mask-${burst.uid}-${idx}`;
               const staggerDelay = Math.min(idx * 0.025, 0.1);
               const { x, y, w, h } = shape.bounds;
               const sheenWidth = Math.max(90, Math.round(w * 0.55));
@@ -311,26 +312,22 @@ export const OverlayApp: React.FC = () => {
                   viewBox={`${-svgPad} ${-svgPad} ${w + svgPad * 2} ${h + svgPad * 2}`}
                   initial={{
                     opacity: 0,
-                    scale: 1.05,
-                    filter: 'blur(2.5px)',
+                    scale: 1.045,
                   }}
                   animate={{
                     opacity: 1,
                     scale: 1,
-                    filter: 'blur(0px)',
                   }}
                   exit={{
                     opacity: 0,
-                    scale: 0.975,
-                    filter: 'blur(2px)',
+                    scale: 0.98,
                     transition: {
                       duration: spring.exitDuration,
                       ease: [0.32, 0.72, 0, 1],
                     },
                   }}
                   transition={{
-                    opacity: { duration: 0.1, delay: staggerDelay, ease: 'easeOut' },
-                    filter: { duration: 0.14, delay: staggerDelay, ease: 'easeOut' },
+                    opacity: { duration: 0.09, delay: staggerDelay, ease: 'easeOut' },
                     scale: { ...spring.enter, delay: staggerDelay },
                   }}
                   style={{
@@ -339,18 +336,23 @@ export const OverlayApp: React.FC = () => {
                     top: y - svgPad,
                     overflow: 'visible',
                     transformOrigin: 'center center',
-                    willChange: 'transform, opacity, filter',
+                    willChange: 'transform, opacity',
                   }}
                 >
                   <defs>
                     <clipPath id={clipId}>
                       <path d={shape.path} />
                     </clipPath>
+                    {/* Edge-only bevel mask: refracts ONLY the outer 5px curved glass rim, keeping interior text 100% sharp */}
+                    <mask id={rimMaskId}>
+                      <rect x={-svgPad} y={-svgPad} width={w + svgPad * 2} height={h + svgPad * 2} fill="black" />
+                      <path d={shape.path} fill="none" stroke="white" strokeWidth="10" strokeLinejoin="round" />
+                    </mask>
                   </defs>
 
-                  {/* Real underlying desktop pixels refracted & vibrancy-boosted inside the glass lens */}
+                  {/* Real underlying desktop pixels refracted ONLY along the curved glass rim */}
                   {backdrop && backdrop.dataUrl && (
-                    <g clipPath={`url(#${clipId})`}>
+                    <g clipPath={`url(#${clipId})`} mask={`url(#${rimMaskId})`}>
                       <image
                         href={backdrop.dataUrl}
                         x={backdrop.x - x}
@@ -359,7 +361,7 @@ export const OverlayApp: React.FC = () => {
                         height={backdrop.h}
                         preserveAspectRatio="none"
                         filter="url(#liquid-backdrop-lens)"
-                        opacity="0.92"
+                        opacity="0.95"
                       />
                     </g>
                   )}
