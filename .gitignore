@@ -1,6 +1,7 @@
 node_modules/
 dist/
 release/
+promo-video/
 native/CopySensor.exe
 native/bin/
 native/webview2/

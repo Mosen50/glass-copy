@@ -1,6 +1,73 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
+function Get-CSharpCode {
+    param([string]$Path)
+
+    # Ignore braces and call-like text inside comments, strings and character literals.
+    $tokens = @'
+//[^\r\n]*|/\*[\s\S]*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'
+'@
+    $source = Get-Content -Raw -LiteralPath $Path
+    [regex]::Replace($source, $tokens, {
+        param($token)
+        if ($token.Value -ceq '"dismiss"') { return $token.Value }
+        return ' '
+    })
+}
+
+function Get-CSharpBlock {
+    param([string]$Source, [string]$Header)
+
+    $block = [regex]::Match($Source, $Header + '\s*(?<body>\{(?:(?>[^{}]+)|(?<nested>\{)|(?<-nested>\}))*(?(nested)(?!))\})')
+    if (!$block.Success) { throw "Could not find the C# block matching $Header." }
+    $block.Groups['body'].Value
+}
+
+function Test-NativeInputSafety {
+    $sensor = Get-CSharpCode (Join-Path $root 'native\CopySensor.cs')
+    foreach ($method in 'OnMouse', 'OnKeyboard', 'EmitDismiss') {
+        $body = Get-CSharpBlock $sensor "\b(?:IntPtr|void)\s+$method\s*\([^)]*\)"
+        if ($body -match '\b(?:Console\s*\.\s*WriteLine|GetForegroundWindow|GetCaret|GetSystemMetrics|GetDoubleClickTime|GetAsyncKeyState|FinishMouseGesture|lock)\s*\(') {
+            throw "CopySensor.$method performs work on the input hook thread."
+        }
+    }
+
+    $hostCode = Get-CSharpCode (Join-Path $root 'native\GlassCopyHost.cs')
+    $dismiss = Get-CSharpBlock $hostCode '\bif\s*\(\s*type\s*==\s*"dismiss"\s*\)'
+    if ($dismiss -match '\bShowOverlayTemporarily\s*\(' -or $dismiss -notmatch '\bHideOverlayImmediately\s*\(') {
+        throw 'The native dismiss handler must hide the overlay immediately.'
+    }
+
+    $window = Get-CSharpBlock $hostCode '\bclass\s+OverlayHostWindow\b[^{}]*'
+    if ($hostCode -match '\bEnableWindow\s*\(\s*overlayHwndHost\s*\.\s*Handle\b' -or
+        $window -match '\bEnableWindow\s*\(\s*Handle\b') {
+        throw 'GlassCopy must never call EnableWindow on the overlay HWND.'
+    }
+    if ($hostCode -match '\bEnableWindow\s*\(') {
+        $methods = [regex]::Matches($hostCode, '(?m)^\s*(?:public|private|protected|internal)\s+[^;{}=\r\n]+\([^;{}]*\)(?=\s*\{)')
+        foreach ($method in $methods) {
+            $body = Get-CSharpBlock $hostCode ([regex]::Escape($method.Value))
+            $aliases = [regex]::Matches($body, '\b(\w+)\s*=\s*overlayHwndHost\s*\.\s*Handle\b')
+            foreach ($alias in $aliases) {
+                if ($body -match ('\bEnableWindow\s*\(\s*' + $alias.Groups[1].Value + '\b')) {
+                    throw 'GlassCopy must never call EnableWindow on an alias for the overlay HWND.'
+                }
+            }
+        }
+    }
+
+    $styles = [regex]::Match($window, '\bExStyle\s*=\s*([^\r\n}]+)').Groups[1].Value
+    foreach ($style in 'WsExTransparent', 'WsExLayered', 'WsExNoActivate') {
+        if ($styles -notmatch "\b$style\b") { throw "The overlay HWND is missing $style." }
+    }
+    if ($window -notmatch '\bSetLayeredWindowAttributes\s*\(\s*Handle\s*,\s*0\s*,\s*255\s*,\s*LwaAlpha\s*\)' -or
+        $hostCode -notmatch '\bSetWinEventHook\s*\(\s*EventSystemForeground\s*,\s*EventSystemForeground\b') {
+        throw 'The overlay HWND is missing layered alpha setup or foreground hook registration.'
+    }
+    Write-Output 'Native input safety checks passed.'
+}
+
 function Assert-BuildOutputsAvailable {
     $buildOutputs = @(
         (Join-Path $root 'native\bin\GlassCopy.exe')
@@ -42,6 +109,7 @@ function Test-CopySensor {
         $process.StandardInput.Flush()
         if ($process.WaitForExit(100)) { throw "CopySensor ($Shutdown) exited after config. $($stderr.GetAwaiter().GetResult())" }
 
+        $exitTimer = [System.Diagnostics.Stopwatch]::StartNew()
         if ($Shutdown -eq 'quit') {
             # Keep stdin open so EOF cannot mask a broken quit command.
             $process.StandardInput.WriteLine('{"type":"quit"}')
@@ -50,13 +118,17 @@ function Test-CopySensor {
             $process.StandardInput.Close()
         }
 
-        if (!$process.WaitForExit(5000)) { throw "CopySensor ($Shutdown) did not exit." }
+        $remainingMs = [Math]::Max(0, 1500 - $exitTimer.ElapsedMilliseconds)
+        if (!$process.WaitForExit([int]$remainingMs) -or $exitTimer.ElapsedMilliseconds -gt 1500) {
+            throw "CopySensor ($Shutdown) did not exit within 1500 ms."
+        }
+        $exitMs = $exitTimer.ElapsedMilliseconds
         $errors = $stderr.GetAwaiter().GetResult()
         if ($process.ExitCode -ne 0 -or $errors) {
             throw "CopySensor ($Shutdown) exited with code $($process.ExitCode). $errors"
         }
         $null = $stdout.GetAwaiter().GetResult()
-        Write-Output "CopySensor passed ready, config and $Shutdown."
+        Write-Output "CopySensor passed ready, config and $Shutdown (exit in $exitMs ms)."
     }
     finally {
         if (!$process.HasExited) {
@@ -67,6 +139,58 @@ function Test-CopySensor {
             }
         }
         $process.Dispose()
+    }
+}
+
+function Test-OverlayDismissal {
+    param([string]$HostPath)
+
+    Add-Type -AssemblyName System.Windows.Forms, WindowsBase, PresentationFramework
+    $assembly = [Reflection.Assembly]::LoadFrom($HostPath)
+    $hostType = $assembly.GetType('GlassCopyHost', $true)
+    $windowType = $assembly.GetType('OverlayHostWindow', $true)
+    $instancePrivate = [Reflection.BindingFlags]'Instance, NonPublic'
+    $hostInstance = $hostType.GetConstructor($instancePrivate, $null, [type[]]@([bool]), $null).Invoke(@($true))
+    $factory = $windowType.GetMethod('CreateAsync')
+    $visibility = $hostType.GetMethod('IsWindowVisible', [Reflection.BindingFlags]'Static, NonPublic')
+    $show = $hostType.GetMethod('ShowOverlayTemporarily', $instancePrivate)
+    $hide = $hostType.GetMethod('HideOverlayImmediately', $instancePrivate)
+    $foreground = $hostType.GetMethod('OnForegroundChanged', $instancePrivate)
+
+    $windowTask = $factory.Invoke($null, @(-32000, -32000, 1, 1))
+    if (!$windowTask.Wait(5000)) { throw 'The overlay HWND failed to start.' }
+    $window = $windowTask.Result
+    try {
+        $hostType.GetField('overlayHwndHost', $instancePrivate).SetValue($hostInstance, $window)
+        foreach ($setting in @{ X = -32000; Y = -32000; W = 1; H = 1 }.GetEnumerator()) {
+            $hostType.GetField("overlayPhys$($setting.Key)", $instancePrivate).SetValue($hostInstance, $setting.Value)
+        }
+        $hwnd = $window.Handle
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        $show.Invoke($hostInstance, @(5000))
+        if (!$visibility.Invoke($null, @($hwnd))) { throw 'The watchdog probe overlay did not become visible.' }
+
+        # Leave the caller without a dispatcher pump and extend the normal hide delay once.
+        Start-Sleep -Milliseconds 700
+        $show.Invoke($hostInstance, @(5000))
+        # Allow scheduling jitter around the native timer without accepting a reset deadline.
+        while ($visibility.Invoke($null, @($hwnd)) -and $timer.ElapsedMilliseconds -lt 1650) {
+            Start-Sleep -Milliseconds 15
+        }
+        if ($visibility.Invoke($null, @($hwnd)) -or $timer.ElapsedMilliseconds -ge 1650) {
+            throw 'The watchdog did not hide the overlay by its original deadline without the UI dispatcher.'
+        }
+        Write-Output "Overlay watchdog hid the HWND without a UI pump in $($timer.ElapsedMilliseconds) ms."
+
+        $show.Invoke($hostInstance, @(5000))
+        if (!$visibility.Invoke($null, @($hwnd))) { throw 'The foreground probe overlay did not become visible.' }
+        $foreground.Invoke($hostInstance, @([IntPtr]::Zero, [uint32]3, [IntPtr]::Zero, 0, 0, [uint32]0, [uint32]0))
+        if ($visibility.Invoke($null, @($hwnd))) { throw 'The foreground callback did not immediately hide the overlay.' }
+        Write-Output 'Foreground callback hid the native overlay immediately.'
+    }
+    finally {
+        $hide.Invoke($hostInstance, @())
+        $window.Dispose()
     }
 }
 
@@ -132,6 +256,7 @@ public static class GlassCopyIconResources
 
 Push-Location -LiteralPath $root
 try {
+    Test-NativeInputSafety
     Write-Output 'Checking TypeScript.'
     & npx.cmd tsc --noEmit
     if ($LASTEXITCODE -ne 0) { throw "TypeScript type check failed ($LASTEXITCODE)." }
@@ -144,7 +269,9 @@ try {
     $sensor = Join-Path $root 'native\CopySensor.exe'
     Test-CopySensor $sensor 'quit'
     Test-CopySensor $sensor 'EOF'
-    Test-PortableArchive (Join-Path $root 'native\bin\GlassCopy.exe')
+    $nativeHost = Join-Path $root 'native\bin\GlassCopy.exe'
+    Test-OverlayDismissal $nativeHost
+    Test-PortableArchive $nativeHost
 
     Write-Output 'Testing glassPath geometry.'
     @'

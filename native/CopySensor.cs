@@ -16,20 +16,20 @@ using System.Windows.Automation.Text;
 using System.Windows.Forms;
 using Application = System.Windows.Forms.Application;
 
-internal sealed class CopySensor : NativeWindow, IDisposable
+internal sealed class CopySensor : NativeWindow
 {
     private const int ClipboardUpdateMessage = 0x031D;
-    private const int QuitMessage = 0x8001;
+    private const int QuitMessage = 0x0012;
     private const int ShortcutWindowMs = 1000;
     private const int DuplicateWindowMs = 120;
     private const int DragWindowMs = 8000;
+    private const int GesturePollMs = 16;
+    private const int GestureSampleWindowMs = 100;
     private const int PreviewLimit = 160;
     private const int RectLimit = 48;
     private const int AutomationBudgetMs = 220;
     private const int KeyboardLowLevelHook = 13;
     private const int MouseLowLevelHook = 14;
-    private const int VkControl = 0x11;
-    private const int VkMenu = 0x12;
     private const int LeftControlKey = 0xA2;
     private const int RightControlKey = 0xA3;
     private const int LeftAltKey = 0xA4;
@@ -42,8 +42,6 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     private const int RightWinKey = 0x5C;
     private const int F4Key = 0x73;
     private const int WKey = 0x57;
-    private const int DoubleClickWidth = 36;
-    private const int DoubleClickHeight = 37;
     private const int VirtualScreenWidth = 78;
     private const int VirtualScreenHeight = 79;
     private const uint UnicodeText = 13;
@@ -56,11 +54,15 @@ internal sealed class CopySensor : NativeWindow, IDisposable
 
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly BlockingCollection<ClipboardUpdate> updates = new BlockingCollection<ClipboardUpdate>(8);
+    private readonly ConcurrentQueue<string> outboundLines = new ConcurrentQueue<string>();
+    private readonly AutoResetEvent outboundSignal = new AutoResetEvent(false);
+    private volatile bool stopping;
+    private int pendingDismissFlag;
     private readonly HookProc keyboardProc;
     private readonly HookProc mouseProc;
-    private IntPtr keyboardHook;
-    private IntPtr mouseHook;
-    private bool clipboardListener;
+    private uint hookThreadId;
+    private uint clipboardThreadId;
+    private volatile Exception clipboardError;
     private volatile bool anyCopy;
     private bool leftCtrl;
     private bool rightCtrl;
@@ -69,18 +71,20 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     private long lastShortcut = -ShortcutWindowMs - 1;
     private long dismissGeneration;
     private bool leftDown;
-    private Point dragMin;
-    private Point dragMax;
-    private Point lastDragEnd;
-    private bool hasDragEnd;
+    private PixelPoint dragMin;
+    private PixelPoint dragMax;
+    // The hook publishes a completed gesture or a cancellation between two version increments.
+    private int gestureVersion;
+    private PixelPoint gestureMin;
+    private PixelPoint gestureMax;
+    private PixelPoint gestureEnd;
+    private long gestureTime = -1;
     private long lastDismissSent = -200;
+    private int lastGestureVersion;
     private Rect lastDrag = Rect.Empty;
+    private Point lastDragEnd;
     private IntPtr dragWindow;
     private long lastDragTime;
-    private Point lastClickPoint;
-    private IntPtr clickWindow;
-    private long lastClickTime;
-    private int clickCount;
     private Task<List<Rect>> automationQuery;
 
     private CopySensor()
@@ -98,11 +102,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
 
         try
         {
-            using (var sensor = new CopySensor())
-            {
-                sensor.Start();
-                Application.Run();
-            }
+            new CopySensor().Run();
             return 0;
         }
         catch (Exception error)
@@ -112,56 +112,124 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         }
     }
 
-    private void Start()
+    private void Run()
     {
-        CreateHandle(new CreateParams { Caption = "GlassCopy Copy Sensor", Parent = new IntPtr(-3) });
-        clipboardListener = AddClipboardFormatListener(Handle);
-        if (!clipboardListener)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not listen for clipboard changes.");
+        hookThreadId = GetCurrentThreadId();
+        NativeMessage message;
+        // Create the hook thread's message queue before any worker can request shutdown.
+        PeekMessage(out message, IntPtr.Zero, 0, 0, 0);
 
-        leftCtrl = GetAsyncKeyState(LeftControlKey) < 0;
-        rightCtrl = GetAsyncKeyState(RightControlKey) < 0;
-        IntPtr module = GetModuleHandle(null);
-        keyboardHook = SetWindowsHookEx(KeyboardLowLevelHook, keyboardProc, module, 0);
-        if (keyboardHook == IntPtr.Zero)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not install the copy shortcut hook.");
-        mouseHook = SetWindowsHookEx(MouseLowLevelHook, mouseProc, module, 0);
-        if (mouseHook == IntPtr.Zero)
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not install the mouse selection hook.");
+        Thread clipboardThread;
+        using (var clipboardReady = new ManualResetEvent(false))
+        {
+            clipboardThread = new Thread(() => RunClipboard(clipboardReady))
+                { IsBackground = true, Name = "GlassCopy clipboard listener" };
+            clipboardThread.SetApartmentState(ApartmentState.STA);
+            clipboardThread.Start();
+            clipboardReady.WaitOne();
+        }
 
-        IntPtr window = Handle;
-        new Thread(() => ProcessUpdates(window)) { IsBackground = true, Name = "GlassCopy clipboard" }.Start();
-        Console.WriteLine("{\"type\":\"ready\"}");
-        new Thread(() => ReadCommands(window)) { IsBackground = true, Name = "GlassCopy commands" }.Start();
+        IntPtr keyboardHook = IntPtr.Zero;
+        IntPtr mouseHook = IntPtr.Zero;
+        try
+        {
+            if (clipboardError != null)
+                throw clipboardError;
+
+            leftCtrl = GetAsyncKeyState(LeftControlKey) < 0;
+            rightCtrl = GetAsyncKeyState(RightControlKey) < 0;
+            leftAlt = GetAsyncKeyState(LeftAltKey) < 0;
+            rightAlt = GetAsyncKeyState(RightAltKey) < 0;
+            IntPtr module = GetModuleHandle(null);
+            keyboardHook = SetWindowsHookEx(KeyboardLowLevelHook, keyboardProc, module, 0);
+            if (keyboardHook == IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not install the copy shortcut hook.");
+            mouseHook = SetWindowsHookEx(MouseLowLevelHook, mouseProc, module, 0);
+            if (mouseHook == IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not install the mouse selection hook.");
+
+            new Thread(FlushOutbound) { IsBackground = true, Name = "GlassCopy stdout" }.Start();
+            new Thread(ProcessUpdates) { IsBackground = true, Name = "GlassCopy clipboard worker" }.Start();
+            new Thread(ReadCommands) { IsBackground = true, Name = "GlassCopy commands" }.Start();
+
+            while (!stopping)
+            {
+                int result = GetMessage(out message, IntPtr.Zero, 0, 0);
+                if (result == 0)
+                    break;
+                if (result == -1)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "The hook message pump failed.");
+                DispatchMessage(ref message);
+            }
+
+            if (clipboardError != null)
+                throw clipboardError;
+        }
+        finally
+        {
+            if (mouseHook != IntPtr.Zero)
+                UnhookWindowsHookEx(mouseHook);
+            if (keyboardHook != IntPtr.Zero)
+                UnhookWindowsHookEx(keyboardHook);
+
+            stopping = true;
+            outboundSignal.Set();
+            PostThreadMessage(clipboardThreadId, QuitMessage, IntPtr.Zero, IntPtr.Zero);
+            // Clipboard access and a blocked stdout pipe must never hold up process exit.
+            clipboardThread.Join(100);
+        }
     }
 
-    public void Dispose()
+    private void RunClipboard(ManualResetEvent ready)
     {
-        if (mouseHook != IntPtr.Zero)
-            UnhookWindowsHookEx(mouseHook);
-        if (keyboardHook != IntPtr.Zero)
-            UnhookWindowsHookEx(keyboardHook);
-        if (clipboardListener)
-            RemoveClipboardFormatListener(Handle);
-        if (Handle != IntPtr.Zero)
-            DestroyHandle();
-        updates.CompleteAdding();
+        bool listening = false;
+        bool initialized = false;
+        System.Windows.Forms.Timer gestureTimer = null;
+        try
+        {
+            clipboardThreadId = GetCurrentThreadId();
+            CreateHandle(new CreateParams { Caption = "GlassCopy Copy Sensor", Parent = new IntPtr(-3) });
+            listening = AddClipboardFormatListener(Handle);
+            if (!listening)
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not listen for clipboard changes.");
+
+            gestureTimer = new System.Windows.Forms.Timer { Interval = GesturePollMs };
+            gestureTimer.Tick += (sender, args) => RefreshMouseGesture();
+            gestureTimer.Start();
+            initialized = true;
+            ready.Set();
+            if (!stopping)
+                Application.Run();
+        }
+        catch (Exception error)
+        {
+            clipboardError = error;
+            if (initialized)
+                RequestStop();
+        }
+        finally
+        {
+            if (!initialized)
+                ready.Set();
+            if (gestureTimer != null)
+                gestureTimer.Dispose();
+            if (listening)
+                RemoveClipboardFormatListener(Handle);
+            if (Handle != IntPtr.Zero)
+                DestroyHandle();
+            updates.CompleteAdding();
+        }
     }
 
     protected override void WndProc(ref Message message)
     {
-        if (message.Msg == QuitMessage)
-        {
-            Application.ExitThread();
-            return;
-        }
-        if (message.Msg == ClipboardUpdateMessage)
+        if (message.Msg == ClipboardUpdateMessage && !stopping)
             QueueClipboardUpdate();
 
         base.WndProc(ref message);
     }
 
-    private void ReadCommands(IntPtr window)
+    private void ReadCommands()
     {
         try
         {
@@ -179,7 +247,13 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         {
             // A closed stdin pipe also ends the sensor.
         }
-        PostMessage(window, QuitMessage, IntPtr.Zero, IntPtr.Zero);
+        RequestStop();
+    }
+
+    private void RequestStop()
+    {
+        stopping = true;
+        PostThreadMessage(hookThreadId, QuitMessage, IntPtr.Zero, IntPtr.Zero);
     }
 
     private IntPtr OnKeyboard(int code, IntPtr message, IntPtr data)
@@ -202,10 +276,10 @@ internal sealed class CopySensor : NativeWindow, IDisposable
                     rightAlt = pressed;
                 else if (pressed)
                 {
-                    bool ctrlDown = (GetAsyncKeyState(VkControl) & 0x8000) != 0;
-                    bool altDown = (GetAsyncKeyState(VkMenu) & 0x8000) != 0;
+                    bool ctrlDown = leftCtrl || rightCtrl;
+                    bool altDown = leftAlt || rightAlt;
                     if (ctrlDown && !altDown && (key == 0x43 || key == 0x2D))
-                        lastShortcut = clock.ElapsedMilliseconds;
+                        Interlocked.Exchange(ref lastShortcut, clock.ElapsedMilliseconds);
                     else if (
                         key == EscapeKey || key == PageUpKey || key == PageDownKey
                         || key == LeftWinKey || key == RightWinKey
@@ -227,16 +301,28 @@ internal sealed class CopySensor : NativeWindow, IDisposable
             {
                 leftDown = true;
                 dragMin = dragMax = ReadHookPoint(data);
-                lastDrag = Rect.Empty;
+                Interlocked.Increment(ref gestureVersion);
+                gestureTime = -1;
+                Interlocked.Increment(ref gestureVersion);
                 EmitDismiss();
             }
             else if (leftDown && (kind == 0x0200 || kind == 0x0202))
             {
-                Point point = ReadHookPoint(data);
-                dragMin = new Point(Math.Min(dragMin.X, point.X), Math.Min(dragMin.Y, point.Y));
-                dragMax = new Point(Math.Max(dragMax.X, point.X), Math.Max(dragMax.Y, point.Y));
+                PixelPoint point = ReadHookPoint(data);
+                dragMin.X = Math.Min(dragMin.X, point.X);
+                dragMin.Y = Math.Min(dragMin.Y, point.Y);
+                dragMax.X = Math.Max(dragMax.X, point.X);
+                dragMax.Y = Math.Max(dragMax.Y, point.Y);
                 if (kind == 0x0202)
-                    FinishMouseGesture(point);
+                {
+                    leftDown = false;
+                    Interlocked.Increment(ref gestureVersion);
+                    gestureMin = dragMin;
+                    gestureMax = dragMax;
+                    gestureEnd = point;
+                    gestureTime = clock.ElapsedMilliseconds;
+                    Interlocked.Increment(ref gestureVersion);
+                }
             }
             else if (kind == 0x0204 || kind == 0x0207 || kind == 0x020A || kind == 0x020E)
             {
@@ -249,52 +335,96 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     private void EmitDismiss()
     {
         Interlocked.Increment(ref dismissGeneration);
-        long now = clock.ElapsedMilliseconds;
-        if (now - lastDismissSent >= 60)
+        if (Interlocked.Exchange(ref pendingDismissFlag, 1) == 0)
+            outboundSignal.Set();
+    }
+
+    private void EnqueueOutbound(string line)
+    {
+        if (string.IsNullOrEmpty(line)) return;
+        outboundLines.Enqueue(line);
+        outboundSignal.Set();
+    }
+
+    private void FlushOutbound()
+    {
+        try
         {
-            lastDismissSent = now;
-            try { Console.WriteLine("{\"type\":\"dismiss\"}"); } catch { }
+            Console.WriteLine("{\"type\":\"ready\"}");
+            while (!stopping)
+            {
+                outboundSignal.WaitOne(250);
+                DrainOutbound();
+            }
+            DrainOutbound();
+        }
+        catch (IOException)
+        {
+            RequestStop();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
-    private static Point ReadHookPoint(IntPtr data)
+    private void DrainOutbound()
     {
-        return new Point(Marshal.ReadInt32(data), Marshal.ReadInt32(data, sizeof(int)));
+        if (Interlocked.Exchange(ref pendingDismissFlag, 0) != 0)
+        {
+            long now = clock.ElapsedMilliseconds;
+            if (now - lastDismissSent >= 50)
+            {
+                lastDismissSent = now;
+                Console.WriteLine("{\"type\":\"dismiss\"}");
+            }
+        }
+        string line;
+        while (outboundLines.TryDequeue(out line))
+        {
+            Console.WriteLine(line);
+        }
     }
 
-    private void FinishMouseGesture(Point point)
+    private static PixelPoint ReadHookPoint(IntPtr data)
     {
-        leftDown = false;
-        long now = clock.ElapsedMilliseconds;
-        IntPtr foreground = GetForegroundWindow();
-        Rect drag = new Rect(dragMin, dragMax);
-        if (drag.Width >= 8 && drag.Height >= 6)
-        {
-            lastDrag = drag;
-            lastDragEnd = point;
-            hasDragEnd = true;
-            lastDragTime = now;
-            dragWindow = foreground;
-            clickCount = 0;
+        return new PixelPoint { X = Marshal.ReadInt32(data), Y = Marshal.ReadInt32(data, sizeof(int)) };
+    }
+
+    private void RefreshMouseGesture()
+    {
+        int version = Volatile.Read(ref gestureVersion);
+        if (version == lastGestureVersion || (version & 1) != 0)
             return;
-        }
 
-        bool sameClickSequence = clickCount > 0 && clickCount < 3 && foreground == clickWindow
-            && now - lastClickTime <= GetDoubleClickTime()
-            && Math.Abs(point.X - lastClickPoint.X) <= GetSystemMetrics(DoubleClickWidth) / 2.0
-            && Math.Abs(point.Y - lastClickPoint.Y) <= GetSystemMetrics(DoubleClickHeight) / 2.0;
-        clickCount = sameClickSequence ? clickCount + 1 : 1;
-        clickWindow = foreground;
-        lastClickPoint = point;
-        lastClickTime = now;
+        PixelPoint min = gestureMin;
+        PixelPoint max = gestureMax;
+        PixelPoint end = gestureEnd;
+        long time = gestureTime;
+        if (Interlocked.CompareExchange(ref gestureVersion, 0, 0) != version)
+            return;
+
+        lastGestureVersion = version;
+        lastDrag = Rect.Empty;
+        // Associate coordinates only while the foreground sample is close to mouse-up.
+        if (time < 0 || clock.ElapsedMilliseconds - time > GestureSampleWindowMs
+            || (long)max.X - min.X < 8 || (long)max.Y - min.Y < 6)
+            return;
+
+        dragWindow = GetForegroundWindow();
+        lastDrag = new Rect(new Point(min.X, min.Y), new Point(max.X, max.Y));
+        lastDragEnd = new Point(end.X, end.Y);
+        lastDragTime = time;
     }
 
     private void QueueClipboardUpdate()
     {
         long now = clock.ElapsedMilliseconds;
-        if ((!anyCopy && now - lastShortcut > ShortcutWindowMs) || !IsClipboardFormatAvailable(UnicodeText))
+        long shortcutTime = Interlocked.Read(ref lastShortcut);
+        if ((!anyCopy && now - shortcutTime > ShortcutWindowMs) || !IsClipboardFormatAvailable(UnicodeText))
             return;
 
+        long dismissGen = Interlocked.Read(ref dismissGeneration);
+        RefreshMouseGesture();
         IntPtr foreground = GetForegroundWindow();
         PixelPoint cursor;
         if (!GetPhysicalCursorPos(out cursor))
@@ -303,22 +433,21 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         Rect drag = Rect.Empty;
         Point dragEnd = new Point(cursor.X, cursor.Y);
         bool useDragEnd = false;
-        if (foreground == dragWindow && now - lastDragTime <= DragWindowMs && IsUsable(lastDrag, maxArea))
+        if (lastGestureVersion == Volatile.Read(ref gestureVersion) && foreground == dragWindow
+            && now - lastDragTime <= DragWindowMs && IsUsable(lastDrag, maxArea))
         {
             drag = lastDrag;
-            if (hasDragEnd)
-            {
-                dragEnd = lastDragEnd;
-                useDragEnd = true;
-            }
+            dragEnd = lastDragEnd;
+            useDragEnd = true;
         }
 
         var update = new ClipboardUpdate
         {
             Sequence = GetClipboardSequenceNumber(),
             ClockTime = now,
+            ShortcutTime = shortcutTime,
             Timestamp = (long)(DateTime.UtcNow - Epoch).TotalMilliseconds,
-            DismissGen = Interlocked.Read(ref dismissGeneration),
+            DismissGen = dismissGen,
             Foreground = foreground,
             Cursor = cursor,
             DragEnd = dragEnd,
@@ -336,7 +465,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         }
     }
 
-    private void ProcessUpdates(IntPtr window)
+    private void ProcessUpdates()
     {
         long id = 0;
         uint lastSequence = 0;
@@ -375,7 +504,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         }
         catch (IOException)
         {
-            PostMessage(window, QuitMessage, IntPtr.Zero, IntPtr.Zero);
+            RequestStop();
         }
     }
 
@@ -474,8 +603,8 @@ internal sealed class CopySensor : NativeWindow, IDisposable
         json.AppendFormat(CultureInfo.InvariantCulture, "],\"cursor\":{{\"x\":{0},\"y\":{1}}}}}",
             update.Cursor.X, update.Cursor.Y);
         if (!anyCopy)
-            Interlocked.Exchange(ref lastShortcut, -ShortcutWindowMs - 1);
-        Console.WriteLine(json.ToString());
+            Interlocked.CompareExchange(ref lastShortcut, -ShortcutWindowMs - 1, update.ShortcutTime);
+        EnqueueOutbound(json.ToString());
     }
 
     private static void AppendJsonString(StringBuilder json, string value)
@@ -814,6 +943,7 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     {
         public uint Sequence;
         public long ClockTime;
+        public long ShortcutTime;
         public long Timestamp;
         public long DismissGen;
         public IntPtr Foreground;
@@ -830,6 +960,18 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     {
         public int X;
         public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMessage
+    {
+        public IntPtr Window;
+        public uint Message;
+        public UIntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public PixelPoint Point;
+        public uint Private;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -860,6 +1002,8 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string name);
     [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll")]
     private static extern IntPtr GlobalLock(IntPtr data);
     [DllImport("kernel32.dll")]
     private static extern UIntPtr GlobalSize(IntPtr data);
@@ -888,8 +1032,6 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")]
-    private static extern uint GetDoubleClickTime();
-    [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -910,7 +1052,13 @@ internal sealed class CopySensor : NativeWindow, IDisposable
     [DllImport("user32.dll")]
     private static extern bool LogicalToPhysicalPointForPerMonitorDPI(IntPtr window, ref PixelPoint point);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool PostMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    private static extern bool PeekMessage(out NativeMessage message, IntPtr window, uint min, uint max, uint remove);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetMessage(out NativeMessage message, IntPtr window, uint min, uint max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr DispatchMessage(ref NativeMessage message);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool PostThreadMessage(uint thread, int message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [DllImport("shcore.dll")]
