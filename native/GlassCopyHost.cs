@@ -20,8 +20,8 @@ using WpfApplication = System.Windows.Application;
 using PhysicalPoint = System.Drawing.Point;
 using PhysicalRect = System.Windows.Rect;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.5.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.5")]
+[assembly: System.Reflection.AssemblyVersion("1.2.6.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.6")]
 
 [ComImport]
 [Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3")]
@@ -86,7 +86,12 @@ internal sealed class OverlayHostWindow : NativeWindow, IDisposable
             ExStyle = WsExTopMost | WsExTransparent | WsExToolWindow | WsExLayered | WsExNoRedirectionBitmap | WsExNoActivate
         };
         CreateHandle(cp);
+        if (Handle != IntPtr.Zero)
+            SetLayeredWindowAttributes(Handle, 0, 255, 0x00000002);
     }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
     protected override void WndProc(ref Message m)
     {
@@ -136,7 +141,9 @@ internal sealed class GlassCopyHost
     private const int SwHide = 0;
     private const int SwShowNoActivate = 4;
     private const uint SwpNoActivate = 0x0010;
+    private const uint SwpHideWindow = 0x0080;
     private static readonly IntPtr HwndTopmost = new IntPtr(-1);
+    private static readonly IntPtr HwndBottom = new IntPtr(1);
     private static readonly Guid IidDCompositionDevice = new Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3");
 
     private static readonly HashSet<string> ValidThemes = new HashSet<string>(
@@ -407,7 +414,8 @@ internal sealed class GlassCopyHost
     private async Task InitOverlayComposition()
     {
         RefreshVirtualScreenMetrics();
-        overlayHwndHost = new OverlayHostWindow(overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH);
+        // Start as 0x0 off-screen hidden window so idle overlay can NEVER block desktop clicks!
+        overlayHwndHost = new OverlayHostWindow(-32000, -32000, 0, 0);
         IntPtr hwnd = overlayHwndHost.Handle;
 
         // Create DirectComposition device, target, and root visual (NO child HWNDs!)
@@ -431,7 +439,7 @@ internal sealed class GlassCopyHost
         overlayController.DefaultBackgroundColor = System.Drawing.Color.Transparent;
         overlayController.RootVisualTarget = dcompVisual;
         overlayController.Bounds = new Rectangle(0, 0, overlayPhysW, overlayPhysH);
-        overlayController.IsVisible = true;
+        overlayController.IsVisible = false;
         dcompDevice.Commit();
 
         overlayCore = overlayController.CoreWebView2;
@@ -508,8 +516,14 @@ internal sealed class GlassCopyHost
     {
         if (overlayHwndHost == null || overlayHwndHost.Handle == IntPtr.Zero || quitting) return;
         IntPtr hwnd = overlayHwndHost.Handle;
-        ShowWindow(hwnd, SwShowNoActivate);
         SetWindowPos(hwnd, HwndTopmost, overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH, SwpNoActivate);
+        if (overlayController != null)
+        {
+            overlayController.Bounds = new Rectangle(0, 0, overlayPhysW, overlayPhysH);
+            overlayController.IsVisible = true;
+        }
+        if (dcompDevice != null) dcompDevice.Commit();
+        ShowWindow(hwnd, SwShowNoActivate);
 
         if (hideOverlayCts != null)
         {
@@ -522,11 +536,8 @@ internal sealed class GlassCopyHost
             if (t.IsCanceled || quitting || wpfApp == null) return;
             wpfApp.Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (hideOverlayCts == cts && overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
-                {
-                    hideOverlayCts = null;
-                    ShowWindow(overlayHwndHost.Handle, SwHide);
-                }
+                if (hideOverlayCts == cts)
+                    HideOverlayImmediately();
             }));
         });
     }
@@ -977,10 +988,15 @@ internal sealed class GlassCopyHost
             try { hideOverlayCts.Cancel(); hideOverlayCts.Dispose(); } catch { }
             hideOverlayCts = null;
         }
+        if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+        {
+            ShowWindow(overlayHwndHost.Handle, SwHide);
+            SetWindowPos(overlayHwndHost.Handle, HwndBottom, -32000, -32000, 0, 0, SwpNoActivate | SwpHideWindow);
+        }
+        if (overlayController != null)
+            overlayController.IsVisible = false;
         if (overlayReady && overlayCore != null)
             PostToCore(overlayCore, new Dictionary<string, object> { { "type", "dismiss" } });
-        if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
-            ShowWindow(overlayHwndHost.Handle, SwHide);
     }
 
     private void HandleSensorLine(string line, long gen)
