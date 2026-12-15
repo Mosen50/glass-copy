@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -14,7 +13,6 @@ using System.Windows;
 using System.Windows.Forms;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Threading;
 using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -22,8 +20,8 @@ using WpfApplication = System.Windows.Application;
 using PhysicalPoint = System.Drawing.Point;
 using PhysicalRect = System.Windows.Rect;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.2.4")]
+[assembly: System.Reflection.AssemblyVersion("1.2.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.2.5")]
 
 [ComImport]
 [Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3")]
@@ -74,10 +72,8 @@ internal sealed class OverlayHostWindow : NativeWindow, IDisposable
     private const int WmMouseActivate = 0x0021;
     private const int HtTransparent = -1;
     private const int MaNoActivate = 3;
-    private const uint LwaAlpha = 0x00000002;
-    private readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
 
-    private OverlayHostWindow(int x, int y, int width, int height)
+    public OverlayHostWindow(int x, int y, int width, int height)
     {
         var cp = new CreateParams
         {
@@ -90,39 +86,7 @@ internal sealed class OverlayHostWindow : NativeWindow, IDisposable
             ExStyle = WsExTopMost | WsExTransparent | WsExToolWindow | WsExLayered | WsExNoRedirectionBitmap | WsExNoActivate
         };
         CreateHandle(cp);
-        if (!SetLayeredWindowAttributes(Handle, 0, 255, LwaAlpha))
-        {
-            int error = Marshal.GetLastWin32Error();
-            DestroyHandle();
-            throw new Win32Exception(error, "Could not set the overlay's layered window attributes.");
-        }
     }
-
-    public static Task<OverlayHostWindow> CreateAsync(int x, int y, int width, int height)
-    {
-        var ready = new TaskCompletionSource<OverlayHostWindow>(TaskCreationOptions.RunContinuationsAsynchronously);
-        // ShowWindow can wait for the HWND's owner. Keep that pump independent of WPF and WebView2.
-        var thread = new Thread(() =>
-        {
-            OverlayHostWindow window;
-            try { window = new OverlayHostWindow(x, y, width, height); }
-            catch (Exception error)
-            {
-                ready.SetException(error);
-                return;
-            }
-
-            ready.SetResult(window);
-            try { Dispatcher.Run(); }
-            finally { window.DestroyHandle(); }
-        }) { IsBackground = true, Name = "GlassCopy overlay HWND" };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        return ready.Task;
-    }
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
     protected override void WndProc(ref Message m)
     {
@@ -141,7 +105,8 @@ internal sealed class OverlayHostWindow : NativeWindow, IDisposable
 
     public void Dispose()
     {
-        dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
+        if (Handle != IntPtr.Zero)
+            DestroyHandle();
     }
 }
 
@@ -170,9 +135,6 @@ internal sealed class GlassCopyHost
     private const int HtCaption = 2;
     private const int SwHide = 0;
     private const int SwShowNoActivate = 4;
-    private const int OverlayWatchdogMs = 1400;
-    private const uint EventSystemForeground = 0x0003;
-    private const uint WinEventOutOfContext = 0x0000;
     private const uint SwpNoActivate = 0x0010;
     private static readonly IntPtr HwndTopmost = new IntPtr(-1);
     private static readonly Guid IidDCompositionDevice = new Guid("C37EA93A-E7AA-450D-B16F-9746CB0407F3");
@@ -192,7 +154,7 @@ internal sealed class GlassCopyHost
     private WpfApplication wpfApp;
     private CoreWebView2Environment webEnv;
 
-    // DirectComposition renders the overlay without WebView2 child windows.
+    // Zero-HWND DirectComposition WebView2 overlay (100% kernel click-through, zero beep!)
     private OverlayHostWindow overlayHwndHost;
     private IDCompositionDevice dcompDevice;
     private IDCompositionTarget dcompTarget;
@@ -201,10 +163,6 @@ internal sealed class GlassCopyHost
     private CoreWebView2 overlayCore;
     private bool overlayReady;
     private CancellationTokenSource hideOverlayCts;
-    private readonly object overlayVisibilityGate = new object();
-    private System.Threading.Timer overlayWatchdog;
-    private WinEventProc foregroundProc;
-    private IntPtr foregroundHook;
     private int overlayPhysX;
     private int overlayPhysY;
     private int overlayPhysW;
@@ -324,12 +282,6 @@ internal sealed class GlassCopyHost
     {
         try
         {
-            foregroundProc = OnForegroundChanged;
-            foregroundHook = SetWinEventHook(EventSystemForeground, EventSystemForeground, IntPtr.Zero,
-                foregroundProc, 0, 0, WinEventOutOfContext);
-            if (foregroundHook == IntPtr.Zero)
-                throw new InvalidOperationException("Could not listen for foreground window changes.");
-
             Directory.CreateDirectory(userDataDir);
             string wv2Data = Path.Combine(userDataDir, "WebView2");
             var options = new CoreWebView2EnvironmentOptions("--disable-background-timer-throttling");
@@ -340,7 +292,6 @@ internal sealed class GlassCopyHost
                 StartSensor();
 
             await InitOverlayComposition();
-            if (quitting) return;
             InitStudioWindow();
 
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -351,7 +302,7 @@ internal sealed class GlassCopyHost
         catch (Exception ex)
         {
             System.Windows.Forms.MessageBox.Show(
-                "GlassCopy could not initialize:\n" + ex.Message,
+                "GlassCopy could not initialize Edge WebView2:\n" + ex.Message,
                 "GlassCopy",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
@@ -362,11 +313,6 @@ internal sealed class GlassCopyHost
     private void OnWpfExit(object sender, ExitEventArgs e)
     {
         quitting = true;
-        if (foregroundHook != IntPtr.Zero)
-        {
-            UnhookWinEvent(foregroundHook);
-            foregroundHook = IntPtr.Zero;
-        }
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         StopSensor();
         if (overlayController != null)
@@ -390,13 +336,6 @@ internal sealed class GlassCopyHost
             appIcon.Dispose();
             appIcon = null;
         }
-    }
-
-    private void OnForegroundChanged(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild,
-        uint eventThread, uint eventTime)
-    {
-        if (!quitting)
-            HideOverlayImmediately();
     }
 
     private void QuitApp()
@@ -468,13 +407,7 @@ internal sealed class GlassCopyHost
     private async Task InitOverlayComposition()
     {
         RefreshVirtualScreenMetrics();
-        var window = await OverlayHostWindow.CreateAsync(overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH);
-        if (quitting)
-        {
-            window.Dispose();
-            return;
-        }
-        overlayHwndHost = window;
+        overlayHwndHost = new OverlayHostWindow(overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH);
         IntPtr hwnd = overlayHwndHost.Handle;
 
         // Create DirectComposition device, target, and root visual (NO child HWNDs!)
@@ -498,7 +431,7 @@ internal sealed class GlassCopyHost
         overlayController.DefaultBackgroundColor = System.Drawing.Color.Transparent;
         overlayController.RootVisualTarget = dcompVisual;
         overlayController.Bounds = new Rectangle(0, 0, overlayPhysW, overlayPhysH);
-        overlayController.IsVisible = false;
+        overlayController.IsVisible = true;
         dcompDevice.Commit();
 
         overlayCore = overlayController.CoreWebView2;
@@ -575,18 +508,8 @@ internal sealed class GlassCopyHost
     {
         if (overlayHwndHost == null || overlayHwndHost.Handle == IntPtr.Zero || quitting) return;
         IntPtr hwnd = overlayHwndHost.Handle;
-        long id = eventCounter;
-        if (overlayController != null) overlayController.IsVisible = true;
+        ShowWindow(hwnd, SwShowNoActivate);
         SetWindowPos(hwnd, HwndTopmost, overlayPhysX, overlayPhysY, overlayPhysW, overlayPhysH, SwpNoActivate);
-        if (quitting || id != eventCounter) return;
-
-        lock (overlayVisibilityGate)
-        {
-            // Every copy in the current visible period shares the native deadline.
-            if (overlayWatchdog == null)
-                ArmOverlayWatchdog(hwnd);
-            ShowWindow(hwnd, SwShowNoActivate);
-        }
 
         if (hideOverlayCts != null)
         {
@@ -599,33 +522,13 @@ internal sealed class GlassCopyHost
             if (t.IsCanceled || quitting || wpfApp == null) return;
             wpfApp.Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (hideOverlayCts == cts)
-                    HideOverlayImmediately();
+                if (hideOverlayCts == cts && overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+                {
+                    hideOverlayCts = null;
+                    ShowWindow(overlayHwndHost.Handle, SwHide);
+                }
             }));
         });
-    }
-
-    private void ArmOverlayWatchdog(IntPtr hwnd)
-    {
-        System.Threading.Timer watchdog = null;
-        watchdog = new System.Threading.Timer(_ =>
-        {
-            lock (overlayVisibilityGate)
-            {
-                if (overlayWatchdog != watchdog) return;
-                if (IsWindowVisible(hwnd))
-                    ShowWindow(hwnd, SwHide);
-                StopOverlayWatchdog();
-            }
-        }, null, OverlayWatchdogMs, Timeout.Infinite);
-        overlayWatchdog = watchdog;
-    }
-
-    private void StopOverlayWatchdog()
-    {
-        if (overlayWatchdog == null) return;
-        overlayWatchdog.Dispose();
-        overlayWatchdog = null;
     }
 
     private void OnDisplaySettingsChanged(object sender, EventArgs e)
@@ -701,7 +604,6 @@ internal sealed class GlassCopyHost
     private void ShowStudio()
     {
         if (quitting) return;
-        HideOverlayImmediately();
         if (studioWindow == null)
         {
             showStudioOnStartup = true;
@@ -992,7 +894,6 @@ internal sealed class GlassCopyHost
         }
 
         ShowOverlayTemporarily(1300);
-        if (quitting || id != eventCounter) return;
         PostToCore(overlayCore, new Dictionary<string, object>
         {
             { "type", "copy-event" },
@@ -1044,9 +945,7 @@ internal sealed class GlassCopyHost
                 }
             }));
         };
-        proc.ErrorDataReceived += (s, e) => { };
         proc.BeginOutputReadLine();
-        proc.BeginErrorReadLine();
     }
 
     private void StopSensor()
@@ -1073,26 +972,15 @@ internal sealed class GlassCopyHost
     private void HideOverlayImmediately()
     {
         ++eventCounter;
-        bool wasShowing = hideOverlayCts != null;
-        lock (overlayVisibilityGate)
-        {
-            if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero
-                && IsWindowVisible(overlayHwndHost.Handle))
-            {
-                ShowWindow(overlayHwndHost.Handle, SwHide);
-                wasShowing = true;
-            }
-            StopOverlayWatchdog();
-        }
         if (hideOverlayCts != null)
         {
             try { hideOverlayCts.Cancel(); hideOverlayCts.Dispose(); } catch { }
             hideOverlayCts = null;
         }
-        if (overlayController != null)
-            overlayController.IsVisible = false;
-        if (wasShowing && overlayReady && overlayCore != null)
+        if (overlayReady && overlayCore != null)
             PostToCore(overlayCore, new Dictionary<string, object> { { "type", "dismiss" } });
+        if (overlayHwndHost != null && overlayHwndHost.Handle != IntPtr.Zero)
+            ShowWindow(overlayHwndHost.Handle, SwHide);
     }
 
     private void HandleSensorLine(string line, long gen)
@@ -1116,7 +1004,10 @@ internal sealed class GlassCopyHost
                 wpfApp.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (quitting || Interlocked.Read(ref sensorGeneration) != gen) return;
-                    HideOverlayImmediately();
+                    if (hideOverlayCts != null)
+                        HideOverlayImmediately();
+                    else
+                        ++eventCounter;
                 }));
             }
             return;
@@ -1364,14 +1255,6 @@ internal sealed class GlassCopyHost
         public int Y;
     }
 
-    private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild,
-        uint eventThread, uint eventTime);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr module,
-        WinEventProc callback, uint process, uint thread, uint flags);
-    [DllImport("user32.dll")]
-    private static extern bool UnhookWinEvent(IntPtr hook);
     [DllImport("dcomp.dll")]
     private static extern int DCompositionCreateDevice(
         IntPtr dxgiDevice,
